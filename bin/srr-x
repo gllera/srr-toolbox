@@ -147,7 +147,7 @@ from bs4 import BeautifulSoup
 
 NS = {"dc": "http://purl.org/dc/elements/1.1/"}
 
-VERSION = "1.8"
+VERSION = "1.9"
 
 UA = {"User-Agent": "SRR-x"}
 MAX_FEED_BYTES = 8_000_000     # feed-XML read cap (the request carries no knob)
@@ -450,12 +450,15 @@ MARKER_ATTRS = {"img": ("src",), "video": ("src", "poster"), "audio": ("src",),
 # since an unquoted value runs past a no-break space or any other non-ASCII
 # space, and html.parser keeps a CDATA section or a "<!-->" comment raw where
 # drr's parse reads markup.
-MARKER_SHAPE_RE = re.compile(r"""(?:src|href|poster)\s*=\s*["']?\s*[#&]""", re.I)
+# Its runs are possessive ("*+", "?+"): no space is a quote, "=", "#" or "&",
+# so a run handed back never matched, and handing it back split a long run of
+# spaces short of a "#" between two "\s*" every way, quadratic in its length.
+MARKER_SHAPE_RE = re.compile(r"""(?:src|href|poster)\s*+=\s*+["']?+\s*+[#&]""", re.I)
 MARKER_PASSES = 4
 # The same shape, past what any parse could read into a "#": "#" itself or a
 # character reference to it ("&#35;", "&#x23;", "&num;"; a numeric one
-# needs no ";" in a value). Group 1 is the "=".
-RAW_MARKER_RE = re.compile(r"""(?:src|href|poster)\s*(=)\s*["']?\s*"""
+# needs no ";" in a value). Group 1 is the "=". Possessive, as above.
+RAW_MARKER_RE = re.compile(r"""(?:src|href|poster)\s*+(=)\s*+["']?+\s*+"""
                            r"""(?:#|&#0*35(?![0-9])|&#x0*23(?![0-9a-f])|&num;)""", re.I)
 
 
