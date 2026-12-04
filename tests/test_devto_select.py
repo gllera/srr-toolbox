@@ -1,10 +1,13 @@
 """Unit tests for srr-devto: state, URL check, listing URL, selection, item.
 
-Run: python3 tests/test_devto_select.py
+Run in the repo's uv project venv (the markers check parses with html5lib):
+    uv run tests/test_devto_select.py
 """
 import importlib.machinery
 import importlib.util
 import os
+
+import html5lib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "..", "bin", "srr-devto")
@@ -91,6 +94,89 @@ check("item: content", it["content"],
 it = mod.build_item({"id": 1, "title": "x", "url": "u", "cover_image": None, "body_html": "<p>B</p>"})
 check("item: no cover", it["content"], "<p>B</p>")
 check_true("item: no lang key", "lang" not in it, str(it))
+
+# ---- asset markers (drr D201)
+#
+# drr takes every "#"-value in an img, video or audio src, a video poster or
+# an a href of an ingest's item for the command's claim on a file in its
+# asset cache, which it uploads into the article and then deletes. An
+# article's HTML is dev.to's, not srr-devto's, so no such value may reach
+# the item: a copied "#tg/chan/1.jpg" would take another feed's media.
+
+WALKED = {"img": ("src",), "video": ("src", "poster"), "audio": ("src",), "a": ("href",)}
+
+
+def drr_markers(content):
+    """The values drr reads as asset markers in content: its parse (HTML5,
+    inside <body>, scripting on), the attributes it walks (by local name, so
+    an SVG <a xlink:href> too), a value that starts with "#"."""
+    doc = html5lib.parse("<!DOCTYPE html><body>" + content, treebuilder="etree",
+                         namespaceHTMLElements=False, scripting=True)
+    found = []
+    for el in doc.find("body").iter():
+        if isinstance(el.tag, str):
+            names = WALKED.get(el.tag.rsplit("}", 1)[-1], ())
+            found += [v for k, v in el.attrib.items()
+                      if k.rsplit("}", 1)[-1] in names and v.startswith("#")]
+    return found
+
+
+def body(html_):
+    return mod.build_item({"id": 2, "title": "t", "url": "u", "body_html": html_})["content"]
+
+
+check("markers: an in-page anchor loses its href, keeps its text",
+      body('<h2><a name="intro" href="#intro">Intro</a></h2>'),
+      '<h2><a name="intro">Intro</a></h2>')
+check("markers: a planted cache path", body('<p><img src="#tg/c/1.jpg" alt="x"></p>'),
+      '<p><img alt="x"></p>')
+check("markers: past leading spaces", body('<img src=" #a">'), "<img>")
+check("markers: a video poster, its src kept",
+      body('<video poster="#p.jpg" src="https://example.com/v.mp4"></video>'),
+      '<video src="https://example.com/v.mp4"></video>')
+check("markers: HTML-encoded", body('<audio src="&#35;a"></audio>'), "<audio></audio>")
+for name, hostile in [
+    ("named reference, unquoted", "<a href=&num;b>b</a>"),
+    ("hex reference", '<img src="&#x23;h">'),
+    ("an SVG link", '<svg><a xlink:href="#x"><text>t</text></a></svg>'),
+    ("<image>, which parses as <img>", '<image src="#y">'),
+    ("inside <template>", '<template><img src="#t"></template>'),
+    # Scripting on, as drr parses: <noscript> is raw text, so the comment
+    # does not hide the <img> after it.
+    ("after a <noscript> that looks like a comment",
+     '<noscript><!--</noscript><img src="#n">-->'),
+    # Text in an SVG <style> is written back unescaped, so once the anchor's
+    # href is gone the serialization parses into an <img>: the next parse
+    # removes it.
+    ("an <img> an SVG <style>'s text turns into",
+     '<a href="#k">k</a><svg><style>&lt;img src="#s"&gt;</style></svg>'),
+    ("a link a table fosters out", '<table><a href="#tb">x</a><tr><td>c</td></tr></table>'),
+]:
+    got = body(hostile)
+    check("markers: none from " + name, drr_markers(got), [])
+check_true("markers: none past leading spaces either",
+           "#" not in body('<img src="\t #a"><a href="  #b">b</a>'))
+check("markers: a link a table fosters out keeps its text",
+      body('<table><a href="#tb">x</a><tr><td>c</td></tr></table>'),
+      "<a>x</a><table><tbody><tr><td>c</td></tr></tbody></table>")
+# drr's parser keeps an <img> inside a <select>'s <option>, html5lib drops
+# it: only what html5lib saw is written back, so the value never reaches drr.
+check_true("markers: none from an element only another parser sees",
+           "#sel" not in body('<a href="#k">k</a><select><option><img src="#sel"></select>'))
+it = mod.build_item({"id": 3, "title": "t", "url": "u", "cover_image": "#tg/c/1.jpg",
+                     "body_html": "<p>B</p>"})
+check("markers: none from the cover", drr_markers(it["content"]), [])
+
+KEPT = ('<p><a href="https://example.com/a#frag">a</a> <a href="/rel/page">b</a> '
+        '<a href="page.html#frag">c</a> <a href="?q=%23tag">d</a></p>'
+        '<img src="https://example.com/i.png"><img src="img/b.png">')
+check("markers: absolute and relative URLs are kept, untouched", body(KEPT), KEPT)
+check("markers: HTML without a marker's shape is untouched",
+      body("<p id='#x' data-x=\"#y\">#tag &amp; <a href='https://example.com/'>x</a></p>"),
+      "<p id='#x' data-x=\"#y\">#tag &amp; <a href='https://example.com/'>x</a></p>")
+check("markers: a #-value drr does not walk is kept",
+      body('<a href="#k">k</a><div data-src="#y"><source src="#s"></div>'),
+      '<a>k</a><div data-src="#y"><source src="#s"></div>')
 
 print()
 if failures:

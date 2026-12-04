@@ -2,8 +2,8 @@
 """SRR external ingest strategy: dev.to's top articles of the month -> SRR items.
 
 Runs in the toolbox's shared uv project venv (repo-root pyproject.toml, via
-the srr-uvrun shebang wrapper) like every bin/ script, though it needs
-nothing beyond the standard library.
+the srr-uvrun shebang wrapper) like every bin/ script; html5lib is the one
+dependency it takes from it (see ASSET MARKERS).
 
 dev.to's public API ranks the last 30 days (`top=30`) by its own score. Each run asks for that ranking ONCE, drops what an earlier run already
 sent, and fetches the body of each remaining article (one request each) to
@@ -35,6 +35,14 @@ The response's `etag` is the state, echoed back by drr next run: compact JSON
 a UTC day number. Entries older than 31 days are pruned (an article that old
 is no longer in the month's ranking). An etag that is not this shape (empty,
 garbage, another strategy's watermark) starts from an empty state.
+
+ASSET MARKERS
+-------------
+drr takes a "#"-value in an img, video or audio src, a video poster or an a
+href of an ingest's item for the command's claim on a file in its shared
+asset cache, which drr uploads into the article and then deletes (drr D201).
+The HTML of an item is dev.to's, not this script's, so every such value in
+it, the cover's src included, is removed (an in-page anchor keeps its text).
 
 FAILURES AND BUDGET
 -------------------
@@ -74,7 +82,9 @@ says. `--top 3` is unaffected.
 import sys, re, json, html, zlib, time, urllib.request, urllib.error, http.client
 from datetime import datetime, timezone
 
-VERSION = "1.0"
+import html5lib
+
+VERSION = "1.1"
 
 DEFAULT_UA = "Mozilla/5.0 (compatible; drr/1.0)"
 DEFAULT_MAX_SIZE = 5_000_000   # read cap when the request carries no max_size
@@ -175,6 +185,74 @@ def encode_state(sent: dict) -> str:
                       sort_keys=True, separators=(",", ":"))
 
 
+# ---------------------------------------------------------------- asset markers
+
+# The attributes drr reads asset markers from, by element (drr D201).
+MARKER_ATTRS = {"img": ("src",), "video": ("src", "poster"), "audio": ("src",),
+                "a": ("href",)}
+# The raw shape every such value has: one of those names, "=", then, past
+# spaces and a quote, "#" or a character reference ("&#35;", "&num;"). HTML
+# without it holds none, whatever parses it.
+MARKER_SHAPE_RE = re.compile(r"""(?:src|href|poster)\s*=\s*["']?\s*[#&]""", re.I)
+MARKER_PASSES = 4
+
+
+def parse_body(content: str):
+    """content parsed as drr parses an item's content: by HTML5's rules, in
+    standards mode, inside <body> from the first byte, scripting on (so a
+    <noscript> is raw text). -> the html5lib etree <body>. A whole document
+    with "<body>" in front, not html5lib's fragment parse, which loses what
+    a table fosters out of it."""
+    doc = html5lib.parse("<!DOCTYPE html><body>" + content, treebuilder="etree",
+                         namespaceHTMLElements=False, scripting=True)
+    return doc.find("body")
+
+
+def body_html(body) -> str:
+    """parse_body's <body> -> its contents as HTML."""
+    body.attrib.clear()
+    out = html5lib.serialize(body, tree="etree", quote_attr_values="always",
+                             omit_optional_tags=False)
+    return out[len("<body>"):-len("</body>")]
+
+
+def drop_markers(root) -> bool:
+    """Remove, under an html5lib etree root, every attribute drr would read as
+    an asset marker; True when one went. Names are matched by their local
+    part ("{ns}name" in the etree), as drr does, so an SVG <a xlink:href> is
+    one; a value counts past leading spaces, which drr does not trim."""
+    dropped = False
+    for el in root.iter():
+        if not isinstance(el.tag, str):    # a comment
+            continue
+        names = MARKER_ATTRS.get(el.tag.rsplit("}", 1)[-1], ())
+        for key in [k for k in el.attrib if k.rsplit("}", 1)[-1] in names]:
+            if el.attrib[key].lstrip().startswith("#"):
+                del el.attrib[key]
+                dropped = True
+    return dropped
+
+
+def strip_markers(content: str) -> str:
+    """content without a value drr would take for an asset marker (ASSET
+    MARKERS in the module doc). Content with no marker's shape is returned as
+    it came. Any other is parsed (parse_body), the values removed and the
+    result written back by html5lib, so what reaches drr holds only what the
+    parse saw (another parser may see an element where html5lib saw none: an
+    <img> in a <select>), and parsed again until a parse finds none: a
+    serialization that parses into a new one (the text of an SVG <style> is
+    written back unescaped) cannot carry it through. Content still changing
+    after MARKER_PASSES parses is cut to its text."""
+    if not MARKER_SHAPE_RE.search(content):
+        return content
+    for n in range(MARKER_PASSES):
+        body = parse_body(content)
+        if not drop_markers(body) and n:
+            return content
+        content = body_html(body)
+    return "<p>%s</p>" % html.escape("".join(body.itertext()))
+
+
 # ---------------------------------------------------------------- selection
 
 def check_url(url) -> None:
@@ -210,7 +288,7 @@ def build_item(article: dict) -> dict:
     item = {
         "guid": fnv1a32(f"dev.to/{article['id']}"),
         "title": article.get("title") or "",
-        "content": content,
+        "content": strip_markers(content),
         "link": article.get("url") or "",
         "published": None,
     }

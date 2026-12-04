@@ -389,7 +389,7 @@ out = subprocess.run([sys.executable, SCRIPT, "--help"], capture_output=True, te
 check("help: exit 0", out.returncode, 0)
 check("help: prints the docstring", out.stdout, mod.__doc__ + "\n")
 out = subprocess.run([sys.executable, SCRIPT, "--version"], capture_output=True, text=True)
-check("version: prints", out.stdout, "srr-devto 1.0\n")
+check("version: prints", out.stdout, "srr-devto 1.1\n")
 
 print()
 if failures:
