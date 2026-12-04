@@ -118,6 +118,19 @@ check("item content with nothing to show: the link",
 check("dateless item", mod.build_item(LOC, {"title": "t", "published": None, "image": "",
                                             "description": "", "site": ""})["published"], None)
 
+# drr (its D201) takes every "#"-value in an img, video or audio src, a video
+# poster or an a href of an ingest's item for the command's claim on a file
+# in its asset cache, which it uploads and then deletes. The item is built
+# from the page's metadata alone, its text escaped and its cover an http(s)
+# URL, so nothing of the page can become one.
+HOSTILE = b"""<html><head><meta property="og:title" content="T">
+<meta property="og:image" content="#tg/c/1.jpg">
+<meta property="og:description" content='&lt;img src="#tg/c/2.jpg"&gt; <a href="#x">'>
+</head><body><a href="#intro">x</a><img src="#tg/c/3.jpg"></body></html>"""
+check("asset markers: none from the page",
+      mod.build_item(LOC, mod.parse_page(HOSTILE, LOC, LASTMOD))["content"],
+      "<p>&lt;img src=&quot;#tg/c/2.jpg&quot;&gt; &lt;a href=&quot;#x&quot;&gt;</p>")
+
 # ---- run_ingest batch semantics, with fakes
 
 NS = 'xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"'
