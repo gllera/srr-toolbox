@@ -32,6 +32,10 @@ A thumbnail that can't be downloaded (CDN hiccup, over srr's --max-asset-size
 cap) falls back to its hotlink: unlike Telegram's token-signed preview CDN,
 i.ytimg.com URLs are public and stable, so degrading beats failing the cycle.
 `srr preview` sends no asset_dir (self-hosting off), so previews hotlink too.
+Only a YouTube-shaped video id (exactly 11 of A-Z a-z 0-9 _ -) names a store
+file: an entry with any other id hotlinks too. In either mode a thumbnail URL
+that is not http(s) (a "#"-value drr would take as an asset marker,
+javascript:, a relative URL) is dropped, leaving the image without a source.
 
 TRIMMING BOILERPLATE — --trim
 -----------------------------
@@ -82,7 +86,7 @@ NS = {
     "yt": "http://www.youtube.com/xml/schemas/2015",
 }
 
-VERSION = "1.2"
+VERSION = "1.3"
 
 UA = {"User-Agent": "SRR-youtube"}
 MAX_FEED_BYTES = 8_000_000   # feed-XML read cap (the request carries no knob for it)
@@ -130,11 +134,31 @@ def fetch_feed(req):
 THUMB_VARIANTS = ("maxresdefault", "sddefault")   # 1280x720, 640x480
 probing = True
 
+# The feed is third-party input, and two of its values reach places drr trusts
+# (D201). The video id names the store file (yt/<vid>.jpg) and the "#/" marker
+# that claims it, and goes into i.ytimg.com URLs, so only a YouTube-shaped id
+# is used for any of them: any other id ("../x", "a/b", "") is treated as a
+# failed download is, and its item hotlinks the feed's thumbnail. And <img src>
+# carries only this script's own marker or an http(s) URL: a "#"-value there
+# would be a marker drr adopts, and any other scheme is dropped.
+VIDEO_ID_RE = re.compile(r"[A-Za-z0-9_-]{11}")
+HTTP_URL_RE = re.compile(r"https?://", re.I)
+
+
+def valid_vid(vid: str) -> bool:
+    return VIDEO_ID_RE.fullmatch(vid or "") is not None
+
+
+def http_url(u: str) -> str:
+    """u when it is an http(s) URL, else '' (a "#"-value, javascript:, a
+    relative or scheme-relative URL, a leading space)."""
+    return u if HTTP_URL_RE.match(u or "") else ""
+
 
 def best_thumb(vid: str, feed_url: str) -> str:
     global probing
     for v in THUMB_VARIANTS:
-        if not probing or not vid:
+        if not probing or not valid_vid(vid):
             break
         u = f"https://i.ytimg.com/vi/{vid}/{v}.jpg"
         try:
@@ -145,7 +169,7 @@ def best_thumb(vid: str, feed_url: str) -> str:
             continue          # this size doesn't exist for this video
         except OSError:
             probing = False   # network trouble, not a missing size
-    return feed_url
+    return http_url(feed_url)
 
 
 def download(url: str, dest: str, cap: int) -> str:
@@ -190,8 +214,11 @@ def download(url: str, dest: str, cap: int) -> str:
 
 def selfhost_thumb(vid: str, feed_url: str, asset_dir: str, cap: int):
     """Download the best thumbnail variant into the store. -> '#/yt/<vid>.jpg'
-    marker, or None to fall back to hotlinking (over-cap file, CDN trouble)."""
+    marker, or None to fall back to hotlinking (over-cap file, CDN trouble, an
+    id that is not YouTube-shaped)."""
     global probing
+    if not valid_vid(vid):
+        return None
     rel = f"yt/{vid}.jpg"
     dest = os.path.join(asset_dir, rel)
     if os.path.exists(dest) and os.path.getsize(dest) > 0:
@@ -200,7 +227,7 @@ def selfhost_thumb(vid: str, feed_url: str, asset_dir: str, cap: int):
         os.utime(dest, None)
         return "#/" + rel
     candidates = [f"https://i.ytimg.com/vi/{vid}/{v}.jpg" for v in THUMB_VARIANTS]
-    if feed_url:
+    if http_url(feed_url):
         candidates.append(feed_url)
     for u in candidates:
         if not probing:
@@ -218,10 +245,10 @@ def selfhost_thumb(vid: str, feed_url: str, asset_dir: str, cap: int):
 
 
 def thumb_src(vid: str, feed_url: str, asset_dir: str, cap: int) -> str:
-    # --selfhost needs a store (srr preview sends none) and a video id to name
-    # the file; any download fallback hotlinks instead — i.ytimg.com URLs are
-    # public and stable, so the item stays correct either way.
-    if SELFHOST and asset_dir and vid:
+    # --selfhost needs a store (srr preview sends none) and a YouTube-shaped
+    # video id to name the file; any download fallback hotlinks instead —
+    # i.ytimg.com URLs are public and stable, so the item stays correct either way.
+    if SELFHOST and asset_dir and valid_vid(vid):
         marker = selfhost_thumb(vid, feed_url, asset_dir, cap)
         if marker:
             return marker

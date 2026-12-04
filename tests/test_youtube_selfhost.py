@@ -199,7 +199,7 @@ check("selfhost: network error -> hotlink fallback",
       mod.thumb_src(VID, HQ, store(), 0), HQ)
 CALLS.clear()
 check("selfhost: latched off after network error",
-      (mod.thumb_src("otherVid0002", HQ, STORE, 0), CALLS), (HQ, []))
+      (mod.thumb_src("otherVid002", HQ, STORE, 0), CALLS), (HQ, []))
 
 # No store (srr preview sends no asset_dir) and no video id: hotlink path.
 reset({MAXRES: ("body", b"x")}, selfhost=True)
@@ -209,6 +209,67 @@ check("selfhost without a store: probes, never GETs", [m for m, _ in CALLS], ["H
 reset({}, selfhost=True)
 check("selfhost without a video id: feed URL, no requests",
       (mod.thumb_src("", HQ, STORE, 0), CALLS), (HQ, []))
+
+
+# --- untrusted video ids and thumbnail URLs (D201) -----------------------------
+#
+# The video id names the store file (yt/<vid>.jpg) and the marker drr adopts,
+# so only a YouTube-shaped id (exactly 11 of [A-Za-z0-9_-]) is ever used for
+# either: any other id is treated as a failed download is (no store file, no
+# marker, the feed's thumbnail hotlinked), and is never put in an i.ytimg.com
+# URL. <img src> only ever carries an http(s) URL or this script's own marker:
+# a "#"-value there would be a marker drr adopts, and anything else is dropped.
+
+def store_files():
+    out = []
+    for root, _, files in os.walk(STORE):
+        out += [os.path.relpath(os.path.join(root, f), STORE) for f in files]
+    return sorted(out)
+
+
+BAD_IDS = ["../x", "a/b", "", "vidA00000012", "vidA000001", "vidA00000.1",
+           "vidA0000001\n", "#vidA000001"]   # "../x" would land in the store's root
+
+for bad in BAD_IDS:
+    variants = {f"https://i.ytimg.com/vi/{bad}/{v}.jpg": ("body", b"V")
+                for v in mod.THUMB_VARIANTS}
+    reset(dict(variants, **{HQ: ("body", b"HQ")}), selfhost=True)
+    got = mod.thumb_src(bad, HQ, store(), 0)
+    check("selfhost: id %r -> feed thumbnail hotlinked, no request, no file" % bad,
+          (got, CALLS, store_files()), (HQ, [], []))
+    reset(variants, selfhost=False)
+    check("hotlink: id %r -> no i.ytimg.com probe" % bad,
+          (mod.thumb_src(bad, HQ, "", 0), CALLS), (HQ, []))
+
+REAL = "a-B_c9-_Z0x"     # real-shaped: all four character classes
+reset({f"https://i.ytimg.com/vi/{REAL}/maxresdefault.jpg": ("body", b"R")},
+      selfhost=True)
+check("selfhost: a real-shaped id still self-hosts",
+      (mod.thumb_src(REAL, HQ, store(), 0), store_files()),
+      (f"#/yt/{REAL}.jpg", [f"yt/{REAL}.jpg"]))
+
+BAD_THUMBS = ["#tg/c/1.jpg", " #a", "#/yt/vidA0000001.jpg", "javascript:alert(1)",
+              "JavaScript:alert(1)", "data:image/png;base64,AAAA",
+              "file:///etc/passwd", "//cdn.example.com/t.jpg", "/t.jpg", "t.jpg",
+              " https://cdn.example.com/t.jpg"]
+
+for bad in BAD_THUMBS:
+    reset({}, selfhost=False)
+    check("hotlink: thumbnail %r dropped" % bad, mod.thumb_src(VID, bad, "", 0), "")
+    reset({bad: ("body", b"X")}, selfhost=True)
+    got = mod.thumb_src(VID, bad, store(), 0)
+    check("selfhost: thumbnail %r dropped, never fetched" % bad,
+          (got, [u for _, u in CALLS if not u.startswith("https://i.ytimg.com/")],
+           store_files()),
+          ("", [], []))
+
+reset({}, selfhost=False)
+check("hotlink: an http thumbnail is kept",
+      mod.thumb_src(VID, "http://cdn.example.com/t.jpg", "", 0),
+      "http://cdn.example.com/t.jpg")
+check("hotlink: an HTTPS thumbnail (any case) is kept",
+      mod.thumb_src(VID, "HTTPS://cdn.example.com/t.jpg", "", 0),
+      "HTTPS://cdn.example.com/t.jpg")
 
 
 # --- download robustness ---------------------------------------------------------
@@ -301,6 +362,38 @@ reset({}, selfhost=False)
 check("guid: entry without yt:videoId falls back to the Atom <id>",
       mod.build_items(ATOM3.encode(), "", 0)[0]["guid"],
       mod.fnv1a32("yt:video:fallbackid"))
+
+
+# A hostile entry: its id would name a path outside yt/, and its thumbnail is
+# a marker drr would adopt. Its item keeps no self-hosted media and no "#"-src;
+# the real-shaped sibling still self-hosts.
+ATOM4 = f"""<feed xmlns="http://www.w3.org/2005/Atom"
+      xmlns:media="http://search.yahoo.com/mrss/"
+      xmlns:yt="http://www.youtube.com/xml/schemas/2015">
+  <entry>
+    <yt:videoId>../x</yt:videoId>
+    <title>Hostile</title>
+    <media:group><media:thumbnail url="&#35;tg/c/1.jpg"/></media:group>
+  </entry>
+  <entry>
+    <yt:videoId>{REAL}</yt:videoId>
+    <title>Real</title>
+    <media:group><media:thumbnail url="javascript:alert(1)"/></media:group>
+  </entry>
+</feed>"""
+reset({f"https://i.ytimg.com/vi/{REAL}/maxresdefault.jpg": ("body", b"R")},
+      selfhost=True)
+hostile, real = mod.build_items(ATOM4.encode(), store(), 0)
+check("items: a hostile entry keeps no thumbnail",
+      hostile["content"],
+      '<p><a href="https://www.youtube.com/watch?v=../x">'
+      '<img src="" alt="Hostile"></a></p>')
+check("items: a real-shaped entry self-hosts despite a javascript: thumbnail",
+      real["content"],
+      f'<p><a href="https://www.youtube.com/watch?v={REAL}">'
+      f'<img src="#/yt/{REAL}.jpg" alt="Real"></a></p>')
+check("items: only the real-shaped entry wrote to the store",
+      store_files(), [f"yt/{REAL}.jpg"])
 
 
 # --- fetch_feed cursor ----------------------------------------------------------
