@@ -343,6 +343,115 @@ mod.SELFHOST = False
 shutil.rmtree(STORE, ignore_errors=True)
 
 
+# --- --selfhost: only a Telegram-shaped data-post names a store file (D201) ---
+#
+# A widget's data-post ("<user>/<id>") names its media's store files
+# (tg/<user>/<id>.jpg) and the "#/" markers drr takes as this command's claim
+# on them, so only a username Telegram would issue ([A-Za-z0-9_]{4,32}) and a
+# post number of ASCII digits are used: a post with any other user keeps its
+# text and gets the open-in-Telegram placeholder a failed download leaves, and
+# a widget whose number is not ASCII digits is skipped, as before.
+
+def post(data_post, img="https://cdn.example.com/file/p.jpg"):
+    return ('<div class="tgme_widget_message" data-post="%s">'
+            '<a class="tgme_widget_message_photo_wrap" '
+            'style="background-image:url(\'%s\')"></a>'
+            '<div class="tgme_widget_message_text">text of %s</div>'
+            '<a class="tgme_widget_message_date"><time '
+            'datetime="2026-06-30T10:00:00+00:00">t</time></a></div>'
+            % (data_post, img, data_post))
+
+
+def channel(*posts):
+    return ('<html><head><meta property="og:title" content="Chan"></head><body>'
+            '<section><div class="tgme_channel_info">i</div>%s</section>'
+            '</body></html>' % "".join(posts))
+
+
+for bad_id in ["mychan/\u00b2", "mychan/\u0663", "mychan/1.5", "mychan/-1",
+               "mychan/" + "9" * 5000, "mychan/"]:
+    try:
+        got = [w["id"] for w in mod.parse_channel_page(
+            channel(post(bad_id), post("mychan/3")))[1]]
+    except Exception as e:
+        got = "raised: %r" % (e,)
+    check("data-post %r: widget skipped, page still read" % bad_id[:20], got, [3])
+
+BAD_USERS = ["../x", "a/b", "abc",   # "../x" would land in the store's root
+              "a" * 33, "#chan", "my-chan",
+             "my.chan", "chan\u00e9l", " mychan", "mychan\n"]
+GOOD_USERS = ["good_name", "chan", "A" * 32, "Mixed_Case_9"]
+
+STORE = tempfile.mkdtemp(prefix="srr-tg-web-test-")
+DOWNLOADS = []
+
+
+def fake_cdn(req_obj, timeout=None):
+    DOWNLOADS.append(req_obj.full_url)
+    return FakeImg()
+
+
+class FakeImg:
+    headers = {"Content-Length": "3"}
+
+    def __init__(self):
+        self._done = False
+
+    def read(self, n=-1):
+        if self._done:
+            return b""
+        self._done = True
+        return b"IMG"
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def store_files():
+    out = []
+    for root, _, files in os.walk(STORE):
+        out += [os.path.relpath(os.path.join(root, f), STORE) for f in files]
+    return sorted(out)
+
+
+ids = range(100, 100 + len(BAD_USERS) + len(GOOD_USERS))
+PAGE_WEB = channel(*(post("%s/%d" % (u, i))
+                     for u, i in zip(BAD_USERS + GOOD_USERS, ids)))
+saved_web_get = mod.web_get
+mod.web_get = lambda url: PAGE_WEB if "before=" not in url else channel()
+mod.urllib.request.urlopen = fake_cdn
+mod.SELFHOST = True
+resp = mod.run_web_ingest({"url": "https://t.me/s/mychan", "asset_dir": STORE})
+items = {it["content"].rsplit("text of ", 1)[1].split("<", 1)[0]: it
+         for it in resp["items"]}
+check("ingest: every post is an item, bad users included",
+      sorted(items), sorted("%s/%d" % (u, i)
+                            for u, i in zip(BAD_USERS + GOOD_USERS, ids)))
+for u, i in zip(BAD_USERS, ids):
+    it = items["%s/%d" % (u, i)]
+    check_true("ingest: user %r -> no marker, open-in-Telegram placeholder" % u,
+               '"#' not in it["content"] and
+               it["content"].startswith("<p><em>[image — <a href=") and
+               "open in Telegram</a>]</em></p>" in it["content"],
+               it["content"])
+check("ingest: only the good users' media were downloaded",
+      len(DOWNLOADS), len(GOOD_USERS))
+check("ingest: only the good users' files are in the store", store_files(),
+      sorted("tg/%s/%d.jpg" % (u.lower(), i)
+             for u, i in zip(GOOD_USERS, ids[len(BAD_USERS):])))
+for u, i in zip(GOOD_USERS, ids[len(BAD_USERS):]):
+    check("ingest: user %r self-hosts" % u[:12],
+          items["%s/%d" % (u, i)]["content"].split("<p>text", 1)[0],
+          '<p><img src="#/tg/%s/%d.jpg" alt=""></p>' % (u.lower(), i))
+
+mod.web_get = saved_web_get
+mod.SELFHOST = False
+shutil.rmtree(STORE, ignore_errors=True)
+
+
 # --- misc helpers ------------------------------------------------------------
 
 check("_url_ext keeps extension",

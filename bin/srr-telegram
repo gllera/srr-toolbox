@@ -82,10 +82,12 @@ to download media into the SRR store instead, like the account mode does:
 
 Trade-offs vs account mode: public channels with previews enabled only; with
 --selfhost, videos above the preview size limit have no downloadable URL — an
-"open in Telegram" link is emitted instead; voice notes, stickers and documents
-are skipped; items carry a different dedup guid than account mode (the preview
-page hides the numeric channel id), so switching an existing feed between modes
-re-imports its backlog once.
+"open in Telegram" link is emitted instead, and so it is for each photo or video
+of a post the page credits to a username Telegram would not issue (anything but
+4-32 of A-Z a-z 0-9 _: that name names the store file); voice notes, stickers
+and documents are skipped; items carry a different dedup guid than account mode
+(the preview page hides the numeric channel id), so switching an existing feed
+between modes re-imports its backlog once.
 
 MANUAL RUNS (parameters instead of stdin)
 -----------------------------------------
@@ -151,7 +153,7 @@ try:
 except ModuleNotFoundError:
     bs4 = BeautifulSoup = None   # only web (no-account) mode needs it
 
-VERSION = "1.9"
+VERSION = "1.10"
 
 
 # --- config -----------------------------------------------------------------
@@ -755,6 +757,14 @@ USERNAME_URL_RE = re.compile(
     r"^(?:https?://)?(?:t|telegram)\.me/(?:s/)?([A-Za-z][A-Za-z0-9_]{2,})/?(?:[?#].*)?$",
     re.I)
 BG_URL_RE = re.compile(r"background-image:\s*url\('([^']+)'\)")
+# A widget's data-post is "<user>/<post number>", and with --selfhost it names
+# the post's media files in the store (tg/<user>/<n>.jpg) and the "#/" markers
+# drr (its D201) takes as this command's claim on them. The page is third-party
+# input, so only a username Telegram would issue names a file (any other post
+# keeps no self-hosted media), and only ASCII digits are a post number (any
+# other widget is skipped: the number is the cursor too).
+POST_USER_RE = re.compile(r"[A-Za-z0-9_]{4,32}")
+POST_ID_RE = re.compile(r"[0-9]{1,18}")
 # In the widget's rich text, <br><br>-runs separate paragraphs (same role as
 # \n\n in the MTProto message text).
 BR_PARA_RE = re.compile(r"(?:\s*<br>\s*){2,}")
@@ -866,7 +876,7 @@ def parse_channel_page(page_html):
     widgets = []
     for w in soup.select("div.tgme_widget_message[data-post]"):
         user, _, mid = w["data-post"].rpartition("/")
-        if not mid.isdigit():
+        if not POST_ID_RE.fullmatch(mid):
             continue
         t = w.select_one("time[datetime]")
         text_el = next((el for el in w.select(".tgme_widget_message_text")
@@ -941,6 +951,8 @@ def web_download(url, dest, cap):
 
 
 def web_media_element(kind, src, rel_base, n, asset_dir, max_media, post_link):
+    """rel_base None = the post may not name a store file (POST_USER_RE): the
+    element is the open-in-Telegram link a failed download leaves."""
     if kind == "video" and not src:
         return ('<p><em>[video too large for the public preview — '
                 '<a href="%s">open in Telegram</a>]</em></p>'
@@ -953,6 +965,9 @@ def web_media_element(kind, src, rel_base, n, asset_dir, max_media, post_link):
     if not asset_dir:
         # preview: no store to download into — placeholders only.
         return "<p><em>[%s]</em></p>" % kind
+    if rel_base is None:
+        return ('<p><em>[%s — <a href="%s">open in Telegram</a>]</em></p>'
+                % (kind, htmllib.escape(post_link, quote=True)))
     rel = rel_base + ("" if n == 0 else "_%d" % n) \
         + _url_ext(src, ".jpg" if kind == "image" else ".mp4")
     dest = os.path.join(asset_dir, rel)
@@ -1040,10 +1055,12 @@ def run_web_ingest(req):
     for w in widgets[:MAX_BATCH]:
         post_user = w["user"] or username
         link = "https://t.me/%s/%d" % (post_user, w["id"])
+        rel_base = ("tg/%s/%d" % (post_user.lower(), w["id"])
+                    if POST_USER_RE.fullmatch(post_user) else None)
         parts = []
         for n, (kind, src) in enumerate(w["media"]):
-            el = web_media_element(kind, src, "tg/%s/%d" % (post_user.lower(),
-                                   w["id"]), n, asset_dir, max_media, link)
+            el = web_media_element(kind, src, rel_base, n, asset_dir, max_media,
+                                   link)
             if el:
                 parts.append(el)
         if w["poll"]:
