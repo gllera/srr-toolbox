@@ -88,7 +88,7 @@ from bs4 import BeautifulSoup
 from bs4.dammit import EntitySubstitution
 from bs4.formatter import HTMLFormatter
 
-VERSION = "2.3"
+VERSION = "2.4"
 
 PROXY_DOMAIN = "translate.goog"
 # sl=auto/tl=en is accepted for a page in any language (sl == tl is a 400)
@@ -227,12 +227,15 @@ MARKER_ATTRS = {"img": ("src",), "video": ("src", "poster"), "audio": ("src",),
 # The raw shape every such value has: one of those names, "=", then, past
 # spaces and a quote, "#" or a character reference ("&#35;", "&num;"). HTML
 # without it holds none, whatever parses it.
-MARKER_SHAPE_RE = re.compile(r"""(?:src|href|poster)\s*=\s*["']?\s*[#&]""", re.I)
+# Its runs are possessive ("*+", "?+"): no space is a quote, "=", "#" or "&",
+# so a run handed back never matched, and handing it back split a long run of
+# spaces short of a "#" between two "\s*" every way, quadratic in its length.
+MARKER_SHAPE_RE = re.compile(r"""(?:src|href|poster)\s*+=\s*+["']?+\s*+[#&]""", re.I)
 MARKER_PASSES = 4
 # The same shape, past what any parse could read into a "#": "#" itself or a
 # character reference to it ("&#35;", "&#x23;", "&num;"; a numeric one
-# needs no ";" in a value). Group 1 is the "=".
-RAW_MARKER_RE = re.compile(r"""(?:src|href|poster)\s*(=)\s*["']?\s*"""
+# needs no ";" in a value). Group 1 is the "=". Possessive, as above.
+RAW_MARKER_RE = re.compile(r"""(?:src|href|poster)\s*+(=)\s*+["']?+\s*+"""
                            r"""(?:#|&#0*35(?![0-9])|&#x0*23(?![0-9a-f])|&num;)""", re.I)
 HTML_NS = "http://www.w3.org/1999/xhtml"
 

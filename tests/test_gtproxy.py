@@ -375,7 +375,7 @@ check("protocol: bad JSON exits 0 with nothing on stdout", (p.returncode, p.stdo
 p = run(["--help"], ITEM)
 check_true("protocol: --help on stderr only", p.stdout == "" and "KNOBS" in p.stderr)
 p = run(["--version"], ITEM)
-check("protocol: --version on stderr only", (p.stdout, p.stderr.split()[:2]), ("", ["srr-gtproxy", "2.3"]))
+check("protocol: --version on stderr only", (p.stdout, p.stderr.split()[:2]), ("", ["srr-gtproxy", "2.4"]))
 p = run(["http://example.com/a"], "")
 check_true("manual: a failure exits non-zero", p.returncode != 0 and "https" in p.stderr, p.stderr)
 
