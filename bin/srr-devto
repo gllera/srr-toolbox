@@ -43,6 +43,9 @@ href of an ingest's item for the command's claim on a file in its shared
 asset cache, which drr uploads into the article and then deletes (drr D201).
 The HTML of an item is dev.to's, not this script's, so every such value in
 it, the cover's src included, is removed (an in-page anchor keeps its text).
+And since no parser is drr's but drr's, every shape of one left in the text
+(a code sample's `href="#x"`, an attribute only another parser reads) has
+its "=" written `&#61;`: text reads the same, and no parse finds a value.
 
 FAILURES AND BUDGET
 -------------------
@@ -84,7 +87,7 @@ from datetime import datetime, timezone
 
 import html5lib
 
-VERSION = "1.1"
+VERSION = "1.2"
 
 DEFAULT_UA = "Mozilla/5.0 (compatible; drr/1.0)"
 DEFAULT_MAX_SIZE = 5_000_000   # read cap when the request carries no max_size
@@ -195,6 +198,11 @@ MARKER_ATTRS = {"img": ("src",), "video": ("src", "poster"), "audio": ("src",),
 # without it holds none, whatever parses it.
 MARKER_SHAPE_RE = re.compile(r"""(?:src|href|poster)\s*=\s*["']?\s*[#&]""", re.I)
 MARKER_PASSES = 4
+# The same shape, past what any parse could read into a "#": "#" itself or a
+# character reference to it ("&#35;", "&#x23;", "&num;"; a numeric one
+# needs no ";" in a value). Group 1 is the "=".
+RAW_MARKER_RE = re.compile(r"""(?:src|href|poster)\s*(=)\s*["']?\s*"""
+                           r"""(?:#|&#0*35(?![0-9])|&#x0*23(?![0-9a-f])|&num;)""", re.I)
 
 
 def parse_body(content: str):
@@ -209,10 +217,13 @@ def parse_body(content: str):
 
 
 def body_html(body) -> str:
-    """parse_body's <body> -> its contents as HTML."""
+    """parse_body's <body> -> its contents as HTML. The text of every element
+    is escaped, a <style>'s or <script>'s too: html5lib writes those raw by
+    name, an SVG or MathML one's included, where a parse reads markup, so
+    escaped markup there came back as live elements."""
     body.attrib.clear()
     out = html5lib.serialize(body, tree="etree", quote_attr_values="always",
-                             omit_optional_tags=False)
+                             omit_optional_tags=False, escape_rcdata=True)
     return out[len("<body>"):-len("</body>")]
 
 
@@ -233,6 +244,17 @@ def drop_markers(root) -> bool:
     return dropped
 
 
+def defuse_markers(content: str) -> str:
+    """content with the "=" of every marker shape left in its raw text
+    written "&#61;", wherever it stands: in text it reads the same, and
+    neither drr's parser nor any other then finds a value there."""
+    while True:
+        out = RAW_MARKER_RE.sub(lambda m: m.group(0).replace("=", "&#61;", 1), content)
+        if out == content:
+            return out
+        content = out
+
+
 def strip_markers(content: str) -> str:
     """content without a value drr would take for an asset marker (ASSET
     MARKERS in the module doc). Content with no marker's shape is returned as
@@ -240,17 +262,21 @@ def strip_markers(content: str) -> str:
     result written back by html5lib, so what reaches drr holds only what the
     parse saw (another parser may see an element where html5lib saw none: an
     <img> in a <select>), and parsed again until a parse finds none: a
-    serialization that parses into a new one (the text of an SVG <style> is
-    written back unescaped) cannot carry it through. Content still changing
-    after MARKER_PASSES parses is cut to its text."""
+    serialization that parses into a new one cannot carry it through. Content
+    still changing after MARKER_PASSES parses is cut to its text. Last, the
+    shapes left in the text are defused (defuse_markers): what a parse other
+    than html5lib's would read differently (an <img> in a <select>) holds
+    none either."""
     if not MARKER_SHAPE_RE.search(content):
         return content
     for n in range(MARKER_PASSES):
         body = parse_body(content)
         if not drop_markers(body) and n:
-            return content
+            break
         content = body_html(body)
-    return "<p>%s</p>" % html.escape("".join(body.itertext()))
+    else:
+        content = "<p>%s</p>" % html.escape("".join(body.itertext()))
+    return defuse_markers(content)
 
 
 # ---------------------------------------------------------------- selection

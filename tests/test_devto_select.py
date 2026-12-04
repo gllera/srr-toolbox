@@ -6,6 +6,7 @@ Run in the repo's uv project venv (the markers check parses with html5lib):
 import importlib.machinery
 import importlib.util
 import os
+import re
 
 import html5lib
 
@@ -104,12 +105,20 @@ check_true("item: no lang key", "lang" not in it, str(it))
 # the item: a copied "#tg/chan/1.jpg" would take another feed's media.
 
 WALKED = {"img": ("src",), "video": ("src", "poster"), "audio": ("src",), "a": ("href",)}
+# A walked name, "=", then, past spaces and a quote, "#" or a character
+# reference that decodes to it (a numeric one needs no ";" in a value).
+RAW_MARKER_RE = re.compile(
+    r"""(?:src|href|poster)\s*(=)\s*["']?\s*"""
+    r"""(?:#|&#0*35(?![0-9])|&#x0*23(?![0-9a-f])|&num;)""", re.I)
 
 
 def drr_markers(content):
     """The values drr reads as asset markers in content: its parse (HTML5,
     inside <body>, scripting on), the attributes it walks (by local name, so
-    an SVG <a xlink:href> too), a value that starts with "#"."""
+    an SVG <a xlink:href> too), a value that starts with "#". Then, parser-
+    independent, "raw: ..." for every marker shape left in the raw text but
+    those values written name="<value>": html5lib is not drr's parser, and a
+    value only drr's parser reads is still one (an <img> in a <select>)."""
     doc = html5lib.parse("<!DOCTYPE html><body>" + content, treebuilder="etree",
                          namespaceHTMLElements=False, scripting=True)
     found = []
@@ -118,7 +127,9 @@ def drr_markers(content):
             names = WALKED.get(el.tag.rsplit("}", 1)[-1], ())
             found += [v for k, v in el.attrib.items()
                       if k.rsplit("}", 1)[-1] in names and v.startswith("#")]
-    return found
+    return found + ["raw: " + content[m.start():m.end() + 16]
+                    for m in RAW_MARKER_RE.finditer(content)
+                    if not any(content.startswith('="%s"' % v, m.start(1)) for v in found)]
 
 
 def body(html_):
@@ -151,9 +162,25 @@ for name, hostile in [
     ("an <img> an SVG <style>'s text turns into",
      '<a href="#k">k</a><svg><style>&lt;img src="#s"&gt;</style></svg>'),
     ("a link a table fosters out", '<table><a href="#tb">x</a><tr><td>c</td></tr></table>'),
+    # html5lib wrote the text of a foreign <style> (or <script>, <noscript>)
+    # back raw, and read the result under the old <select> rules, which drop
+    # the <img>; drr's parser keeps it.
+    ('escaped markup an SVG <style> writes back into a <select>',
+     '<svg><style>&lt;/style&gt;&lt;/svg&gt;&lt;select&gt;&lt;img src=#tg/c/1.jpg&gt;</style></svg>'),
+    ('escaped markup a MathML <style> writes back into a <select>',
+     '<math><style>&lt;/style&gt;&lt;/math&gt;&lt;select&gt;&lt;a href=#tg/c/1.jpg&gt;x&lt;/a&gt;</style></math>'),
+    ('escaped markup an SVG <noscript> writes back into a <select>',
+     '<svg><noscript>&lt;/noscript&gt;&lt;/svg&gt;&lt;select&gt;&lt;img src=#tg/c/1.jpg&gt;</noscript></svg>'),
 ]:
     got = body(hostile)
     check("markers: none from " + name, drr_markers(got), [])
+for where, hostile in [
+        ("an SVG <style>",
+         "<svg><style>&lt;/style&gt;&lt;/svg&gt;&lt;select&gt;&lt;img src=#x&gt;</style></svg>"),
+        ("a MathML <script>",
+         "<math><script>&lt;/script&gt;&lt;/math&gt;&lt;select&gt;&lt;a href=#x&gt;</script></math>")]:
+    check_true("markers: escaped markup in %s stays text" % where,
+               "<select" not in body(hostile), body(hostile))
 check_true("markers: none past leading spaces either",
            "#" not in body('<img src="\t #a"><a href="  #b">b</a>'))
 check("markers: a link a table fosters out keeps its text",
@@ -174,9 +201,14 @@ check("markers: absolute and relative URLs are kept, untouched", body(KEPT), KEP
 check("markers: HTML without a marker's shape is untouched",
       body("<p id='#x' data-x=\"#y\">#tag &amp; <a href='https://example.com/'>x</a></p>"),
       "<p id='#x' data-x=\"#y\">#tag &amp; <a href='https://example.com/'>x</a></p>")
-check("markers: a #-value drr does not walk is kept",
+# A #-value in an attribute drr does not walk keeps its value, but its "="
+# is defused with every other shape: the raw text cannot say whose it is.
+check("markers: a #-value drr does not walk keeps its value, its \"=\" defused",
       body('<a href="#k">k</a><div data-src="#y"><source src="#s"></div>'),
-      '<a>k</a><div data-src="#y"><source src="#s"></div>')
+      '<a>k</a><div data-src&#61;"#y"><source src&#61;"#s"></div>')
+check("markers: a shape in text reads the same, its \"=\" written &#61;",
+      body('<a href="#k">k</a><pre><code>&lt;a href="#top"&gt;</code></pre>'),
+      '<a>k</a><pre><code>&lt;a href&#61;"#top"&gt;</code></pre>')
 
 print()
 if failures:
