@@ -22,11 +22,14 @@ Run in the repo's uv project venv:
 """
 import importlib.machinery
 import importlib.util
+import itertools
 import json
 import os
 import re
 import shutil
+import signal
 import tempfile
+import time
 import urllib.error
 
 import html5lib
@@ -162,6 +165,116 @@ for script, (run, own) in SCRIPTS.items():
 check("srr-x: its own marker still reaches the item",
       parsed_markers(srrx.build_content('<p><img src="%s"></p>' % PIC, "nitter.example.com", "",
                                         False, "", STORE, 0)), [X_OWN])
+
+
+# --- linear time ---------------------------------------------------------------
+#
+# The marker regexes read the whole raw text, a page of up to 8 MB in
+# srr-gtproxy. A walked name and "=" before a long run of spaces that never
+# reaches a "#" must cost time linear in the run: "\s*["']?\s*" split it
+# between its two "\s*" every way first, quadratic (40,000 spaces took ~4 s).
+
+LIMIT = 1.0       # seconds; linear is a few milliseconds
+WS = " " * 200_000
+MIXED = " \t\n\r\f\v\xa0\u3000" * 25_000      # spaces of several kinds, all \s
+HOSTILE = {}
+for name in ("src", "href", "poster", "SRC"):
+    HOSTILE[name + "=, spaces"] = "<p>%s=%sx</p>" % (name, WS)
+    HOSTILE[name + '=", spaces'] = '<p>%s="%sx</p>' % (name, WS)
+    HOSTILE[name + "=, spaces, ', spaces"] = "<p>%s=%s'%sx</p>" % (name, WS, WS)
+HOSTILE["src, mixed spaces, =, mixed spaces"] = "<p>src%s=%sx</p>" % (MIXED, MIXED)
+HOSTILE["src=, mixed spaces, \", mixed spaces"] = '<p>src=%s"%sx</p>' % (MIXED, MIXED)
+MARKED = '<p><img src="#a"></p>'      # a marker first: the parse, then the defuse, runs
+
+
+def on_alarm(signum, frame):
+    raise TimeoutError
+
+
+signal.signal(signal.SIGALRM, on_alarm)
+
+
+def slow(fn, prefix=""):
+    """The HOSTILE cases fn(prefix + case) takes LIMIT or more over, as
+    "label: seconds". The alarm cuts one short at LIMIT: CPython's re checks
+    for signals as it runs, so the old regexes' minutes are not waited out."""
+    out = []
+    for label, case in HOSTILE.items():
+        start = time.perf_counter()
+        signal.setitimer(signal.ITIMER_REAL, LIMIT)
+        try:
+            fn(prefix + case)
+            signal.setitimer(signal.ITIMER_REAL, 0)
+        except TimeoutError:
+            pass
+        took = time.perf_counter() - start
+        if took >= LIMIT:
+            out.append("%s: %.2fs" % (label, took))
+    return out
+
+
+for script, mod, own in (("srr-devto", devto, None), ("srr-gtproxy", gtproxy, None),
+                         ("srr-x", srrx, frozenset({X_OWN}))):
+    args = () if own is None else (own,)
+    check("%s: MARKER_SHAPE_RE in linear time" % script,
+          slow(mod.MARKER_SHAPE_RE.search), [])
+    check("%s: MARKER_SHAPE_RE in linear time, through strip_markers" % script,
+          slow(lambda c: mod.strip_markers(c, *args)), [])
+    check("%s: RAW_MARKER_RE in linear time" % script,
+          slow(mod.RAW_MARKER_RE.search), [])
+    check("%s: RAW_MARKER_RE in linear time, through defuse_markers" % script,
+          slow(lambda c: mod.defuse_markers(c, *args)), [])
+    check("%s: RAW_MARKER_RE in linear time, through strip_markers after a marker" % script,
+          slow(lambda c: mod.strip_markers(c, *args), MARKED), [])
+check("srr-gtproxy: both in linear time, through the whole step (clean)",
+      slow(run_gtproxy, MARKED), [])
+check("srr-telegram: RAW_MARKER_RE in linear time", slow(tg.RAW_MARKER_RE.search), [])
+check("srr-telegram: RAW_MARKER_RE in linear time, through defuse_markers",
+      slow(tg.defuse_markers), [])
+
+
+# --- the same matches ----------------------------------------------------------
+#
+# The linear regexes match exactly what the quadratic ones did: every match,
+# at the same place, its "=" (group 1) included. Checked over the corpus and
+# every string of a walked name and up to five pieces after it.
+
+OLD_SHAPE_RE = re.compile(r"""(?:src|href|poster)\s*=\s*["']?\s*[#&]""", re.I)
+OLD_RAW_RE = re.compile(r"""(?:src|href|poster)\s*(=)\s*["']?\s*"""
+                        r"""(?:#|&#0*35(?![0-9])|&#x0*23(?![0-9a-f])|&num;)""", re.I)
+PIECES = [" ", "\t\xa0", '"', "'", "=", "#", "&#35;", "&", "x"]
+SAMPLES = [c for cases in CORPUS.values() for c in cases] + [
+    name + "".join(tail) for name in ("src", "HREF", "poster")
+    for k in range(6) for tail in itertools.product(PIECES, repeat=k)]
+
+
+def matches(rx, s):
+    return [(m.span(), m.regs[1:]) for m in rx.finditer(s)]
+
+
+def differ(old, new):
+    """The SAMPLES old and new match differently, the first three."""
+    out = []
+    for s in SAMPLES:
+        if matches(old, s) != matches(new, s):
+            out.append((s, matches(old, s), matches(new, s)))
+            if len(out) == 3:
+                break
+    return out
+
+
+DIFFER = {}       # (pattern, flags) -> differ's answer; the scripts share them
+for script, mod in (("srr-devto", devto), ("srr-gtproxy", gtproxy), ("srr-x", srrx),
+                    ("srr-telegram", tg)):
+    for attr, old in (("MARKER_SHAPE_RE", OLD_SHAPE_RE), ("RAW_MARKER_RE", OLD_RAW_RE)):
+        new = getattr(mod, attr, None)
+        if new is None:                       # srr-telegram only defuses
+            continue
+        key = (new.pattern, new.flags)
+        if key not in DIFFER:
+            DIFFER[key] = differ(old, new)
+        check("%s: %s matches what it did (%d samples)" % (script, attr, len(SAMPLES)),
+              DIFFER[key], [])
 
 shutil.rmtree(STORE, ignore_errors=True)
 
