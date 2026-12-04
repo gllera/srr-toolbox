@@ -15,6 +15,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import shutil
 import tempfile
 import urllib.error
@@ -625,12 +626,20 @@ check_true("selfhost: native gif mp4 and poster use store markers, still "
 # the markers of the media srr-x downloaded itself must.
 
 WALKED = {"img": ("src",), "video": ("src", "poster"), "audio": ("src",), "a": ("href",)}
+# A walked name, "=", then, past spaces and a quote, "#" or a character
+# reference that decodes to it (a numeric one needs no ";" in a value).
+RAW_MARKER_RE = re.compile(
+    r"""(?:src|href|poster)\s*(=)\s*["']?\s*"""
+    r"""(?:#|&#0*35(?![0-9])|&#x0*23(?![0-9a-f])|&num;)""", re.I)
 
 
 def drr_markers(content):
     """The values drr reads as asset markers in content: its parse (HTML5,
     inside <body>, scripting on), the attributes it walks (by local name, so
-    an SVG <a xlink:href> too), a value that starts with "#"."""
+    an SVG <a xlink:href> too), a value that starts with "#". Then, parser-
+    independent, "raw: ..." for every marker shape left in the raw text but
+    those values written name="<value>": html5lib is not drr's parser, and a
+    value only drr's parser reads is still one (an <img> in a <select>)."""
     doc = html5lib.parse("<!DOCTYPE html><body>" + content, treebuilder="etree",
                          namespaceHTMLElements=False, scripting=True)
     found = []
@@ -639,7 +648,9 @@ def drr_markers(content):
             names = WALKED.get(el.tag.rsplit("}", 1)[-1], ())
             found += [v for k, v in el.attrib.items()
                       if k.rsplit("}", 1)[-1] in names and v.startswith("#")]
-    return found
+    return found + ["raw: " + content[m.start():m.end() + 16]
+                    for m in RAW_MARKER_RE.finditer(content)
+                    if not any(content.startswith('="%s"' % v, m.start(1)) for v in found)]
 
 
 HOSTILE = ('<p><a href="#intro">skip</a> <img src="#tg/c/1.jpg"> <img src=" #a">'
@@ -692,6 +703,22 @@ for w in WRAPPERS:
             "nitter.net", "", False, "", STORE, 0)
         check("markers: %r around srr-x's own + %r is not its own" % (w[:6], sep),
               drr_markers(got), [MARKER])
+
+# html5lib wrote the text of a foreign <style> (or <script>, <noscript>) back
+# raw, and read the result under the old <select> rules, which drop the
+# <img>; drr's parser keeps it.
+got = mod.build_content('<p><img src="%s"></p>' % PIC + '<svg><style>&lt;/style&gt;&lt;/svg&gt;&lt;select&gt;&lt;img src=#tg/c/1.jpg&gt;</style></svg>', "nitter.net", "",
+                        False, "", STORE, 0)
+check("markers: none from escaped markup an SVG <style> writes back into a <select>", drr_markers(got), [MARKER])
+check_true("markers: the escaped markup an SVG <style> stays text", "<select" not in got, got)
+got = mod.build_content('<p><img src="%s"></p>' % PIC + '<math><style>&lt;/style&gt;&lt;/math&gt;&lt;select&gt;&lt;a href=#tg/c/1.jpg&gt;x&lt;/a&gt;</style></math>', "nitter.net", "",
+                        False, "", STORE, 0)
+check("markers: none from escaped markup a MathML <style> writes back into a <select>", drr_markers(got), [MARKER])
+check_true("markers: the escaped markup a MathML <style> stays text", "<select" not in got, got)
+got = mod.build_content('<p><img src="%s"></p>' % PIC + '<svg><noscript>&lt;/noscript&gt;&lt;/svg&gt;&lt;select&gt;&lt;img src=#tg/c/1.jpg&gt;</noscript></svg>', "nitter.net", "",
+                        False, "", STORE, 0)
+check("markers: none from escaped markup an SVG <noscript> writes back into a <select>", drr_markers(got), [MARKER])
+check_true("markers: the escaped markup an SVG <noscript> stays text", "<select" not in got, got)
 
 # Only an https URL is downloaded, for every kind of media: a description's
 # file: poster would otherwise be copied from the local disk into the store

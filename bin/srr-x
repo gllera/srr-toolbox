@@ -25,7 +25,9 @@ the instance staying alive (only the next fetch does):
     "#"-value in an img, video or audio src, a video poster or an a href is
     drr's claim on a file in its shared asset cache, which it uploads and
     then deletes (drr D201), and the description is the instance's HTML.
-    Only the markers of the media --selfhost downloaded stay.
+    Only the markers of the media --selfhost downloaded stay, and every
+    other shape of one left in the text (an attribute only another parser
+    reads) has its "=" written &#61;, so no parse finds a value there.
 
 Nitter's title prefixes (per its rss.nimf, mutually exclusive):
   * "RT by @x: "  retweets/reposts — kept, prefix and all, and attributed to
@@ -145,7 +147,7 @@ from bs4 import BeautifulSoup
 
 NS = {"dc": "http://purl.org/dc/elements/1.1/"}
 
-VERSION = "1.7"
+VERSION = "1.8"
 
 UA = {"User-Agent": "SRR-x"}
 MAX_FEED_BYTES = 8_000_000     # feed-XML read cap (the request carries no knob)
@@ -450,6 +452,11 @@ MARKER_ATTRS = {"img": ("src",), "video": ("src", "poster"), "audio": ("src",),
 # drr's parse reads markup.
 MARKER_SHAPE_RE = re.compile(r"""(?:src|href|poster)\s*=\s*["']?\s*[#&]""", re.I)
 MARKER_PASSES = 4
+# The same shape, past what any parse could read into a "#": "#" itself or a
+# character reference to it ("&#35;", "&#x23;", "&num;"; a numeric one
+# needs no ";" in a value). Group 1 is the "=".
+RAW_MARKER_RE = re.compile(r"""(?:src|href|poster)\s*(=)\s*["']?\s*"""
+                           r"""(?:#|&#0*35(?![0-9])|&#x0*23(?![0-9a-f])|&num;)""", re.I)
 
 
 def parse_body(content: str):
@@ -465,11 +472,14 @@ def parse_body(content: str):
 
 def body_html(body) -> str:
     """parse_body's <body> -> its contents as HTML. Boolean attributes keep
-    their ="" (controls="", muted=""), as bs4 writes them."""
+    their ="" (controls="", muted=""), as bs4 writes them. The text of every
+    element is escaped, a <style>'s or <script>'s too: html5lib writes those
+    raw by name, an SVG or MathML one's included, where a parse reads markup,
+    so escaped markup there came back as live elements."""
     body.attrib.clear()
     out = html5lib.serialize(body, tree="etree", quote_attr_values="always",
                              omit_optional_tags=False,
-                             minimize_boolean_attributes=False)
+                             minimize_boolean_attributes=False, escape_rcdata=True)
     return out[len("<body>"):-len("</body>")]
 
 
@@ -492,26 +502,46 @@ def drop_markers(root, own) -> bool:
     return dropped
 
 
+def defuse_markers(content: str, own=frozenset()) -> str:
+    """content with the "=" of every marker shape left in its raw text
+    written "&#61;", wherever it stands, but own's markers as body_html
+    writes them (name="<marker>"): in text it reads the same, and neither
+    drr's parser nor any other then finds a value there."""
+    def defuse(m):
+        if any(m.string.startswith('="%s"' % o, m.start(1)) for o in own):
+            return m.group(0)
+        return m.group(0).replace("=", "&#61;", 1)
+    while True:
+        out = RAW_MARKER_RE.sub(defuse, content)
+        if out == content:
+            return out
+        content = out
+
+
 def strip_markers(content: str, own=frozenset()) -> str:
     """content without a value drr would take for an asset marker, but the
     markers in own (this script's, for the media it downloaded). Content
     with no marker's shape is returned as it came. Any other, the script's
-    own markers included, is parsed (parse_body), the values removed and the result written
-    back by html5lib, so what reaches drr holds only what the parse saw
-    (another parser, html.parser or drr's, may see an element where html5lib
-    saw none: an <img> after a comment inside <noscript>, or in a <select>),
-    and parsed again until a parse finds none: a serialization that parses
-    into a new one (the text of an SVG <style> is written back unescaped)
-    cannot carry it through. Content still changing after MARKER_PASSES
-    parses is cut to its text."""
+    own markers included, is parsed (parse_body), the values removed and the
+    result written back by html5lib, so what reaches drr holds only what the
+    parse saw (another parser, html.parser or drr's, may see an element where
+    html5lib saw none: an <img> after a comment inside <noscript>), and
+    parsed again until a parse finds none: a serialization that parses into
+    a new one cannot carry it through. Content still changing after
+    MARKER_PASSES parses is cut to its text. Last, the shapes left in the
+    text but own's are defused (defuse_markers): what a parse other than
+    html5lib's would read differently (an <img> in a <select>) holds none
+    either."""
     if not MARKER_SHAPE_RE.search(content):
         return content
     for n in range(MARKER_PASSES):
         body = parse_body(content)
         if not drop_markers(body, own) and n:
-            return content
+            break
         content = body_html(body)
-    return "<p>%s</p>" % html.escape("".join(body.itertext()))
+    else:
+        content = "<p>%s</p>" % html.escape("".join(body.itertext()))
+    return defuse_markers(content, own)
 
 
 def flat_video(soup, src, poster, gif):
