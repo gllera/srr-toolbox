@@ -214,6 +214,19 @@ mod.OPTS["limit"] = 30
 out = mod.run_ingest(dict(REQ, etag="not-a-date"))
 check("junk etag: starts from scratch", len(out["items"]), 4)
 
+# A location that is not http(s) is never fetched, and is no item.
+SITEMAP_OK = SITEMAP
+SITEMAP = SITEMAP.replace("</urlset>",
+                          "<url><loc>file:///etc/hostname</loc>"
+                          "<lastmod>2026-10-18T05:00:00Z</lastmod></url></urlset>")
+FETCHED.clear()
+out = mod.run_ingest(dict(REQ))
+check("file: location: never fetched", [u for u in FETCHED if not u.startswith("https://")], [])
+check("file: location: no item, the http(s) pages are",
+      [i["link"] for i in out["items"]],
+      ["https://example.com/posts/p%d/" % n for n in range(1, 5)])
+SITEMAP = SITEMAP_OK
+
 print()
 if failures:
     raise SystemExit("FAILED: %d test(s): %s" % (len(failures), ", ".join(failures)))

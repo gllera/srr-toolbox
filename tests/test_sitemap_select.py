@@ -7,9 +7,11 @@ under test has no third-party deps):
     uv run tests/test_sitemap_select.py
 """
 import gzip
+import html
 import importlib.machinery
 import importlib.util
 import os
+import urllib.error
 from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -107,6 +109,31 @@ check("index children", children, ["https://example.com/sitemaps/posts-1.xml",
                                    "https://example.com/sitemaps/pages-1.xml",
                                    "https://example.com/sitemaps/broken.xml",
                                    "https://example.com/sitemaps/nested.xml"])
+
+# Only an http(s) location is read: urllib also opens file:, data: and ftp:,
+# so a sitemap (or an index) listing one would make the ingest read the local
+# disk. Any other location is skipped, as one without a <loc> is.
+NOT_HTTP = ["file:///etc/passwd", "data:text/html,<title>x</title>",
+            "ftp://example.com/a/", "javascript:alert(1)", "/posts/relative/",
+            "example.com/posts/no-scheme/", "//example.com/posts/scheme-relative/",
+            "httpx://example.com/a/"]
+LM = "<lastmod>2026-10-18T12:00:00Z</lastmod>"
+HOSTILE_SET = (f"<urlset {NS}>"
+               + "".join(f"<url><loc>{html.escape(u)}</loc>{LM}</url>" for u in NOT_HTTP)
+               + f"<url><loc>HTTPS://example.com/posts/kept/</loc>{LM}</url>"
+               + f"<url><loc>http://example.com/posts/kept-too/</loc>{LM}</url>"
+               + "</urlset>")
+check("urlset: only http(s) locations are entries",
+      [l for l, _ in mod.parse_sitemap(HOSTILE_SET.encode())[1]],
+      ["HTTPS://example.com/posts/kept/", "http://example.com/posts/kept-too/"])
+HOSTILE_INDEX = (f"<sitemapindex {NS}>"
+                 + "".join(f"<sitemap><loc>{html.escape(u)}</loc></sitemap>"
+                           for u in NOT_HTTP)
+                 + "<sitemap><loc>https://example.com/sitemaps/kept.xml</loc></sitemap>"
+                 + "</sitemapindex>")
+check("index: only http(s) children",
+      mod.parse_sitemap(HOSTILE_INDEX.encode())[1],
+      ["https://example.com/sitemaps/kept.xml"])
 try:
     mod.parse_sitemap(b"<html><body>not a sitemap</body></html>")
     check_true("non-sitemap root rejected", False)
@@ -230,6 +257,18 @@ packed = gzip.compress(URLSET.encode())
 body, _ = mod.fetch_bytes("https://example.com/sitemap.xml.gz", len(packed))
 check_true("gzip: cap applies to the decoded bytes too",
            len(body) == len(packed) < len(URLSET), f"{len(body)} {len(packed)} {len(URLSET)}")
+for bad in ["file:///etc/hostname", "data:,hello", "ftp://example.com/s.xml"]:
+    OPENED = []
+    mod.urllib.request.urlopen = lambda req, timeout=0: OPENED.append(req.full_url)
+    try:
+        mod.fetch_bytes(bad, 5_000_000)
+        got = "fetched"
+    except urllib.error.URLError as e:
+        got = "refused" if "http" in str(e) else "other: %s" % e
+    except Exception as e:
+        got = "raised: %r" % (e,)
+    check("fetch_bytes: %s refused, never opened" % bad.split(":")[0], (got, OPENED),
+          ("refused", []))
 mod.urllib.request.urlopen = real_urlopen
 
 print()

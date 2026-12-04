@@ -26,6 +26,9 @@ HOW ENTRIES ARE PICKED
   the children whose URL matches RE — cheap when an index lists sections you
   do not want (`--sitemap-match ofertas`).
 - `--match RE` keeps only the page URLs matching RE (e.g. `/posts/`).
+- Only http(s) locations are read: an entry or a child sitemap whose
+  `<loc>` has any other scheme (file:, data:, ftp:) or none is ignored, as
+  one without a `<loc>` is.
 - Entries without `<lastmod>` are ignored: without a date there is no order
   and no watermark, so a sitemap that carries none is not a source this
   strategy can read.
@@ -72,7 +75,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 
-VERSION = "1.0"
+VERSION = "1.1"
 
 DEFAULT_UA = "Mozilla/5.0 (compatible; drr/1.0)"
 DEFAULT_MAX_SIZE = 5_000_000   # read cap when the request carries no max_size
@@ -81,6 +84,15 @@ DEFAULT_SINCE_DAYS = 7
 TIMEOUT = 30
 
 SITEMAP_NS = "http://www.sitemaps.org/schemas/sitemap/0.9"
+
+# Only an http(s) URL is ever fetched. A sitemap is third-party input, and
+# urllib also opens file:, data: and ftp: URLs, so a listed file: URL would
+# make the ingest read the local disk.
+HTTP_URL_RE = re.compile(r"https?://", re.I)
+
+
+def is_http(url: str) -> bool:
+    return HTTP_URL_RE.match(url) is not None
 
 # Options (--match & co.) are per-process settings, not request fields: set by
 # main() from argv before the request is built, like srr-youtube's --selfhost.
@@ -135,8 +147,11 @@ def rfc3339(d) -> str:
 
 def fetch_bytes(url: str, cap: int):
     """GET url, gzip accepted, -> (body bytes, final url). Raises
-    urllib.error.HTTPError / URLError / OSError on failure. The body is cut
-    at cap bytes, before and after gzip decoding."""
+    urllib.error.HTTPError / URLError / OSError on failure, URLError for a
+    URL that is not http(s). The body is cut at cap bytes, before and after
+    gzip decoding."""
+    if not is_http(url):
+        raise urllib.error.URLError(f"not an http(s) URL: {url[:80]!r}")
     hdr = {"User-Agent": OPTS["ua"], "Accept-Encoding": "gzip",
            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"}
     r = urllib.request.urlopen(urllib.request.Request(url, headers=hdr), timeout=TIMEOUT)
@@ -156,14 +171,15 @@ def _local(tag: str) -> str:
 
 
 def parse_sitemap(body: bytes):
-    """-> ("index", [child urls]) or ("urlset", [(loc, lastmod datetime|None)]).
-    Raises ET.ParseError on malformed XML, ValueError on a non-sitemap root."""
+    """-> ("index", [child urls]) or ("urlset", [(loc, lastmod datetime|None)]),
+    http(s) locations only. Raises ET.ParseError on malformed XML, ValueError
+    on a non-sitemap root."""
     root = ET.fromstring(body)
     kind = _local(root.tag)
     if kind == "sitemapindex":
         return "index", [loc.strip() for sm in root if _local(sm.tag) == "sitemap"
                          for loc in [sm.findtext(f"{{{SITEMAP_NS}}}loc") or sm.findtext("loc") or ""]
-                         if loc.strip()]
+                         if is_http(loc.strip())]
     if kind != "urlset":
         raise ValueError(f"not a sitemap: root element is <{kind}>")
     entries = []
@@ -171,7 +187,7 @@ def parse_sitemap(body: bytes):
         if _local(u.tag) != "url":
             continue
         loc = (u.findtext(f"{{{SITEMAP_NS}}}loc") or u.findtext("loc") or "").strip()
-        if not loc:
+        if not is_http(loc):
             continue
         lastmod = parse_instant(u.findtext(f"{{{SITEMAP_NS}}}lastmod") or u.findtext("lastmod"))
         entries.append((loc, lastmod))
