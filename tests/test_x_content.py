@@ -674,6 +674,46 @@ got = mod.build_content('<p><img src="%s ../../../tg/c/1.jpg"><img src="%s"></p>
                         % (MARKER, PIC), "nitter.net", "", False, "", STORE, 0)
 check("markers: a copied value that starts with srr-x's own goes", drr_markers(got), [MARKER])
 
+# Nothing in the raw text decides what is srr-x's own. An unquoted value ends
+# only at an ASCII space, tab, newline or form feed, so a value that starts
+# with srr-x's marker and goes on past a no-break space, a vertical tab or any
+# other Unicode space is one value for drr ("x/<name>\xa0/../../tg/c/1.jpg"
+# is another feed's file once the path is cleaned). And html.parser keeps a
+# CDATA section or a "<!-->" or "<!--->" comment raw where drr's parse sees
+# the comment end at the first ">" and reads what follows as markup, which
+# bs4 then writes back as it came.
+SEPARATORS = ["\xa0", "\x0b", "\x1c", "\x85", "\u2028", "\u3000", "\u200a", "\u202f"]
+WRAPPERS = ["<![CDATA[ a > %s ]]>", "<!--> %s -->", "<!---> %s -->"]
+for w in WRAPPERS:
+    for sep in SEPARATORS:
+        got = mod.build_content(
+            '<p><img src="%s"></p>' % PIC
+            + w % ("<img src=%s%s/../../tg/c/1.jpg>" % (MARKER, sep)),
+            "nitter.net", "", False, "", STORE, 0)
+        check("markers: %r around srr-x's own + %r is not its own" % (w[:6], sep),
+              drr_markers(got), [MARKER])
+
+# Only an https URL is downloaded, for every kind of media: a description's
+# file: poster would otherwise be copied from the local disk into the store
+# under srr-x's own marker, and published.
+SECRET = "file:///nonexistent-srr-x-test/secret.jpg"
+reset({V_MP4: ("body", b"MP4"), SECRET: ("body", b"SECRET")}, selfhost=True)
+mod.VIDEOS = True
+got = mod.build_content('<video poster="%s"><source src="%s"></video>'
+                        % (SECRET, V_MP4), "nitter.net", "", False, "", store(), 0)
+check("selfhost: a file: poster is never fetched",
+      [u for _, u, _ in CALLS], [V_MP4])
+check("selfhost: a file: poster is not in the store, the mp4 is",
+      sorted(os.listdir(os.path.join(STORE, "x"))), [os.path.basename(mod.asset_rel(V_MP4))])
+check("selfhost: a file: poster gets no marker",
+      drr_markers(got), ["#/" + mod.asset_rel(V_MP4)])
+for bad in [SECRET, "http://pbs.twimg.com/media/A.jpg", "data:image/png;base64,AAAA",
+            "ftp://example.com/a.jpg", "#/x/00000000.jpg", "/media/A.jpg",
+            " https://example.com/a.jpg", "HTTPS://example.com/a.jpg"]:
+    reset({bad: ("body", b"X")}, selfhost=True)
+    check("selfhost_media: %r -> no marker, no request" % bad,
+          (mod.selfhost_media(bad, store(), 0), CALLS, mod.probing), (None, [], True))
+
 # --- fetch: feed URL, cursor headers, 304, 429, redirects -------------------------
 #
 # The feed fetch rides httpx over HTTP/2 (nitter.poast.org 403s HTTP/1.1);

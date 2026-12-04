@@ -109,8 +109,9 @@ Add --selfhost to download each image, video and poster into the SRR store
 instead (straight from the CDN, never through the nitter proxy). A download
 that fails (CDN hiccup, over srr's --max-asset-size cap — which actually
 bites on video) falls back to its hotlink: the CDN URLs are public and
-stable, so degrading beats failing the cycle. `srr preview` sends no
-asset_dir (self-hosting off), so previews hotlink too.
+stable, so degrading beats failing the cycle. Only an https URL is ever
+downloaded; any other stays as it came. `srr preview` sends no asset_dir
+(self-hosting off), so previews hotlink too.
 
 MANUAL RUNS (parameters instead of stdin)
 -----------------------------------------
@@ -144,7 +145,7 @@ from bs4 import BeautifulSoup
 
 NS = {"dc": "http://purl.org/dc/elements/1.1/"}
 
-VERSION = "1.6"
+VERSION = "1.7"
 
 UA = {"User-Agent": "SRR-x"}
 MAX_FEED_BYTES = 8_000_000     # feed-XML read cap (the request carries no knob)
@@ -409,9 +410,15 @@ probing = True
 
 
 def selfhost_media(url: str, asset_dir: str, cap: int):
-    """Download one image into the store. -> '#/x/<name>' marker, or None to
-    fall back to hotlinking (missing media, over-cap file, CDN trouble)."""
+    """Download one image or video into the store. -> '#/x/<name>' marker, or
+    None to fall back to hotlinking (missing media, over-cap file, CDN
+    trouble, a URL that is not https)."""
     global probing
+    if not url.startswith("https://"):
+        # The description is third-party HTML, and urllib also opens file:,
+        # data: and ftp: URLs: a file: poster would be copied from the local
+        # disk into the store under this script's own marker, and published.
+        return None
     rel = asset_rel(url)
     dest = os.path.join(asset_dir, rel)
     if os.path.exists(dest) and os.path.getsize(dest) > 0:
@@ -435,11 +442,13 @@ def selfhost_media(url: str, asset_dir: str, cap: int):
 MARKER_ATTRS = {"img": ("src",), "video": ("src", "poster"), "audio": ("src",),
                 "a": ("href",)}
 # The raw shape every such value has: one of those names, "=", then, past
-# spaces and a quote, "#" or a character reference ("&#35;", "&num;"); the
-# group that matched is the raw value, to its closing quote. HTML without it
-# holds none, whatever parses it.
-MARKER_SHAPE_RE = re.compile(r"""(?:src|href|poster)\s*=\s*"""
-                             r"""(?:"\s*([#&][^"]*)|'\s*([#&][^']*)|([#&][^\s>]*))""", re.I)
+# spaces and a quote, "#" or a character reference ("&#35;", "&num;"). HTML
+# without it holds none, whatever parses it. It only says that a parse is
+# needed: the raw text never says which value is one of this script's own,
+# since an unquoted value runs past a no-break space or any other non-ASCII
+# space, and html.parser keeps a CDATA section or a "<!-->" comment raw where
+# drr's parse reads markup.
+MARKER_SHAPE_RE = re.compile(r"""(?:src|href|poster)\s*=\s*["']?\s*[#&]""", re.I)
 MARKER_PASSES = 4
 
 
@@ -455,10 +464,12 @@ def parse_body(content: str):
 
 
 def body_html(body) -> str:
-    """parse_body's <body> -> its contents as HTML."""
+    """parse_body's <body> -> its contents as HTML. Boolean attributes keep
+    their ="" (controls="", muted=""), as bs4 writes them."""
     body.attrib.clear()
     out = html5lib.serialize(body, tree="etree", quote_attr_values="always",
-                             omit_optional_tags=False)
+                             omit_optional_tags=False,
+                             minimize_boolean_attributes=False)
     return out[len("<body>"):-len("</body>")]
 
 
@@ -484,8 +495,8 @@ def drop_markers(root, own) -> bool:
 def strip_markers(content: str, own=frozenset()) -> str:
     """content without a value drr would take for an asset marker, but the
     markers in own (this script's, for the media it downloaded). Content
-    with no marker's shape but those of own is returned as it came. Any
-    other is parsed (parse_body), the values removed and the result written
+    with no marker's shape is returned as it came. Any other, the script's
+    own markers included, is parsed (parse_body), the values removed and the result written
     back by html5lib, so what reaches drr holds only what the parse saw
     (another parser, html.parser or drr's, may see an element where html5lib
     saw none: an <img> after a comment inside <noscript>, or in a <select>),
@@ -493,7 +504,7 @@ def strip_markers(content: str, own=frozenset()) -> str:
     into a new one (the text of an SVG <style> is written back unescaped)
     cannot carry it through. Content still changing after MARKER_PASSES
     parses is cut to its text."""
-    if all((m[1] or m[2] or m[3]) in own for m in MARKER_SHAPE_RE.finditer(content)):
+    if not MARKER_SHAPE_RE.search(content):
         return content
     for n in range(MARKER_PASSES):
         body = parse_body(content)
