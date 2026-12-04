@@ -153,7 +153,7 @@ try:
 except ModuleNotFoundError:
     bs4 = BeautifulSoup = None   # only web (no-account) mode needs it
 
-VERSION = "1.12"
+VERSION = "1.13"
 
 
 # --- config -----------------------------------------------------------------
@@ -774,8 +774,11 @@ KEEP_TAGS = {"b", "strong", "i", "em", "u", "s", "del", "code", "pre"}
 # The raw shape of a value drr reads as an asset marker (drr D201): a walked
 # name, "=", then, past spaces and a quote, "#" or a character reference to
 # it ("&#35;", "&#x23;", "&num;"; a numeric one needs no ";" in a value).
-# Group 1 is the "=".
-RAW_MARKER_RE = re.compile(r"""(?:src|href|poster)\s*(=)\s*["']?\s*"""
+# Group 1 is the "=". Its runs are possessive ("*+", "?+"): no space is a
+# quote, "=", "#" or "&", so a run handed back never matched, and handing it
+# back split a long run of spaces short of a "#" between two "\s*" every way,
+# quadratic in its length.
+RAW_MARKER_RE = re.compile(r"""(?:src|href|poster)\s*+(=)\s*+["']?+\s*+"""
                            r"""(?:#|&#0*35(?![0-9])|&#x0*23(?![0-9a-f])|&num;)""", re.I)
 
 
