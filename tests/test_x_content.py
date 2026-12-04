@@ -20,6 +20,8 @@ import tempfile
 import urllib.error
 import xml.etree.ElementTree as ET
 
+import html5lib
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "..", "bin", "srr-x")
 
@@ -612,6 +614,65 @@ check_true("selfhost: native gif mp4 and poster use store markers, still "
            (G_TAG % ("#/" + mod.asset_rel(G_THUMB),
                      "#/" + mod.asset_rel(G_MP4))) in it["content"],
            it["content"])
+
+# --- asset markers (drr D201) ----------------------------------------------------
+#
+# drr takes every "#"-value in an img, video or audio src, a video poster or
+# an a href of an ingest's item for the command's claim on a file in its
+# asset cache, which it uploads into the article and then deletes. The
+# description is the instance's HTML, not srr-x's, so none of its values may
+# reach the item (a copied "#tg/chan/1.jpg" would take another feed's media);
+# the markers of the media srr-x downloaded itself must.
+
+WALKED = {"img": ("src",), "video": ("src", "poster"), "audio": ("src",), "a": ("href",)}
+
+
+def drr_markers(content):
+    """The values drr reads as asset markers in content: its parse (HTML5,
+    inside <body>, scripting on), the attributes it walks (by local name, so
+    an SVG <a xlink:href> too), a value that starts with "#"."""
+    doc = html5lib.parse("<!DOCTYPE html><body>" + content, treebuilder="etree",
+                         namespaceHTMLElements=False, scripting=True)
+    found = []
+    for el in doc.find("body").iter():
+        if isinstance(el.tag, str):
+            names = WALKED.get(el.tag.rsplit("}", 1)[-1], ())
+            found += [v for k, v in el.attrib.items()
+                      if k.rsplit("}", 1)[-1] in names and v.startswith("#")]
+    return found
+
+
+HOSTILE = ('<p><a href="#intro">skip</a> <img src="#tg/c/1.jpg"> <img src=" #a">'
+           ' <video poster="#p.jpg"></video> <audio src="&#35;a"></audio>'
+           ' <svg><a xlink:href="#x"><text>t</text></a></svg>'
+           ' <noscript><!--</noscript><img src="#n">--></noscript>'
+           ' <a href="https://example.com/a#frag">a</a> <a href="/rel/page">r</a>'
+           ' <img src="https://example.com/i.png"></p>')
+reset({}, selfhost=False)
+got = mod.build_content(HOSTILE, "nitter.net", "", False, "", "", 0)
+check("markers: none from the description", drr_markers(got), [])
+check_true("markers: no #-value in a walked attribute, leading spaces or not",
+           all(v not in got for v in ('"#intro"', "#tg/", '" #a"', "#p.jpg", '"#a"', '"#x"')),
+           got)
+check_true("markers: a link keeps its text", "<a>skip</a>" in got, got)
+check_true("markers: absolute and relative URLs are kept",
+           'href="https://example.com/a#frag"' in got and 'href="/rel/page"' in got
+           and 'src="https://example.com/i.png"' in got, got)
+
+# The media srr-x downloaded keeps its marker (a cache hit: no request).
+reset({}, selfhost=True)
+os.makedirs(os.path.dirname(dest()), exist_ok=True)
+with open(dest(), "wb") as fh:
+    fh.write(b"IMG")
+got = mod.build_content(HOSTILE + '<p><img src="%s"></p>' % PIC, "nitter.net", "",
+                        False, "", STORE, 0)
+check("markers: only srr-x's own reaches the item", drr_markers(got), [MARKER])
+# A copied value that only starts with srr-x's own marker is not its own:
+# "x/<name> ../../../tg/c/1.jpg" is another feed's file once the path is
+# cleaned.
+got = mod.build_content('<p><img src="%s ../../../tg/c/1.jpg"><img src="%s"></p>'
+                        % (MARKER, PIC), "nitter.net", "", False, "", STORE, 0)
+check("markers: a copied value that starts with srr-x's own goes", drr_markers(got), [MARKER])
 
 # --- fetch: feed URL, cursor headers, 304, 429, redirects -------------------------
 #

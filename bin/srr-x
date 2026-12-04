@@ -4,8 +4,9 @@ through a Nitter instance (default: https://nitter.net).
 
 Runs in the toolbox's shared uv project venv (repo-root pyproject.toml, via
 the srr-uvrun shebang wrapper) like every bin/ script; needs beautifulsoup4
-(description rewriting) and httpx[http2] (feed fetch + video resolution —
-some instances 403 plain HTTP/1.1) from that venv.
+(description rewriting), html5lib (asset markers, below) and httpx[http2]
+(feed fetch + video resolution — some instances 403 plain HTTP/1.1) from
+that venv.
 
 X serves no feeds and its read API is paid, but nitter.net rebuilds a public
 account's timeline as RSS. This strategy fetches that RSS and rewrites every
@@ -20,6 +21,11 @@ the instance staying alive (only the next fetch does):
     which goes back to www.youtube.com / youtu.be
   * item links -> https://x.com/<author>/status/<id>
   * nitter's inline max-width styles stripped (the reader sizes images)
+  * every value drr would take for this script's asset marker removed: a
+    "#"-value in an img, video or audio src, a video poster or an a href is
+    drr's claim on a file in its shared asset cache, which it uploads and
+    then deletes (drr D201), and the description is the instance's HTML.
+    Only the markers of the media --selfhost downloaded stay.
 
 Nitter's title prefixes (per its rss.nimf, mutually exclusive):
   * "RT by @x: "  retweets/reposts — kept, prefix and all, and attributed to
@@ -132,12 +138,13 @@ import urllib.parse, urllib.request, urllib.error
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
 
+import html5lib
 import httpx
 from bs4 import BeautifulSoup
 
 NS = {"dc": "http://purl.org/dc/elements/1.1/"}
 
-VERSION = "1.5"
+VERSION = "1.6"
 
 UA = {"User-Agent": "SRR-x"}
 MAX_FEED_BYTES = 8_000_000     # feed-XML read cap (the request carries no knob)
@@ -424,6 +431,78 @@ def selfhost_media(url: str, asset_dir: str, cap: int):
     return None
 
 
+# The attributes drr reads asset markers from, by element (drr D201).
+MARKER_ATTRS = {"img": ("src",), "video": ("src", "poster"), "audio": ("src",),
+                "a": ("href",)}
+# The raw shape every such value has: one of those names, "=", then, past
+# spaces and a quote, "#" or a character reference ("&#35;", "&num;"); the
+# group that matched is the raw value, to its closing quote. HTML without it
+# holds none, whatever parses it.
+MARKER_SHAPE_RE = re.compile(r"""(?:src|href|poster)\s*=\s*"""
+                             r"""(?:"\s*([#&][^"]*)|'\s*([#&][^']*)|([#&][^\s>]*))""", re.I)
+MARKER_PASSES = 4
+
+
+def parse_body(content: str):
+    """content parsed as drr parses an item's content: by HTML5's rules, in
+    standards mode, inside <body> from the first byte, scripting on (so a
+    <noscript> is raw text). -> the html5lib etree <body>. A whole document
+    with "<body>" in front, not html5lib's fragment parse, which loses what
+    a table fosters out of it."""
+    doc = html5lib.parse("<!DOCTYPE html><body>" + content, treebuilder="etree",
+                         namespaceHTMLElements=False, scripting=True)
+    return doc.find("body")
+
+
+def body_html(body) -> str:
+    """parse_body's <body> -> its contents as HTML."""
+    body.attrib.clear()
+    out = html5lib.serialize(body, tree="etree", quote_attr_values="always",
+                             omit_optional_tags=False)
+    return out[len("<body>"):-len("</body>")]
+
+
+def drop_markers(root, own) -> bool:
+    """Remove, under an html5lib etree root, every attribute drr would read as
+    an asset marker, except a value in own; True when one went. Names are
+    matched by their local part ("{ns}name" in the etree), as drr does, so an
+    SVG <a xlink:href> is one; a value counts past leading spaces, which drr
+    does not trim."""
+    dropped = False
+    for el in root.iter():
+        if not isinstance(el.tag, str):    # a comment
+            continue
+        names = MARKER_ATTRS.get(el.tag.rsplit("}", 1)[-1], ())
+        for key in [k for k in el.attrib if k.rsplit("}", 1)[-1] in names]:
+            v = el.attrib[key]
+            if v.lstrip().startswith("#") and v not in own:
+                del el.attrib[key]
+                dropped = True
+    return dropped
+
+
+def strip_markers(content: str, own=frozenset()) -> str:
+    """content without a value drr would take for an asset marker, but the
+    markers in own (this script's, for the media it downloaded). Content
+    with no marker's shape but those of own is returned as it came. Any
+    other is parsed (parse_body), the values removed and the result written
+    back by html5lib, so what reaches drr holds only what the parse saw
+    (another parser, html.parser or drr's, may see an element where html5lib
+    saw none: an <img> after a comment inside <noscript>, or in a <select>),
+    and parsed again until a parse finds none: a serialization that parses
+    into a new one (the text of an SVG <style> is written back unescaped)
+    cannot carry it through. Content still changing after MARKER_PASSES
+    parses is cut to its text."""
+    if all((m[1] or m[2] or m[3]) in own for m in MARKER_SHAPE_RE.finditer(content)):
+        return content
+    for n in range(MARKER_PASSES):
+        body = parse_body(content)
+        if not drop_markers(body, own) and n:
+            return content
+        content = body_html(body)
+    return "<p>%s</p>" % html.escape("".join(body.itertext()))
+
+
 def flat_video(soup, src, poster, gif):
     """The one <video> shape emitted everywhere: the attr set srr's #sanitize
     allowlists, same as srr-telegram's. GIFs additionally autoplay muted in a
@@ -443,8 +522,17 @@ def flat_video(soup, src, poster, gif):
 
 def build_content(desc_html, host, creator, is_rt, reply_to, asset_dir, cap):
     """Rewrite one item's description: every URL pointed home, styles dropped,
-    --selfhost markers swapped in, retweets attributed to their author and
-    replies to the account they answer."""
+    --selfhost markers swapped in, every other value drr would take for an
+    asset marker removed, retweets attributed to their author and replies to
+    the account they answer."""
+    own = set()    # the markers of the media downloaded for this item
+
+    def selfhost(url):
+        marker = selfhost_media(url, asset_dir, cap)
+        if marker:
+            own.add(marker)
+        return marker
+
     soup = BeautifulSoup(desc_html, "html.parser")
     for a in soup.find_all("a", href=True):
         old, new = a["href"], rewrite_url(a["href"], host)
@@ -477,8 +565,8 @@ def build_content(desc_html, host, creator, is_rt, reply_to, asset_dir, cap):
             gif = "/tweet_video/" in src      # decide before markers hide it
             if SELFHOST and asset_dir:
                 if poster:
-                    poster = selfhost_media(poster, asset_dir, cap) or poster
-                src = selfhost_media(src, asset_dir, cap) or src
+                    poster = selfhost(poster) or poster
+                src = selfhost(src) or src
             v.replace_with(flat_video(soup, src, poster, gif))
         elif poster:
             v.replace_with(soup.new_tag("img", src=poster))
@@ -503,20 +591,20 @@ def build_content(desc_html, host, creator, is_rt, reply_to, asset_dir, cap):
             gif = "/tweet_video/" in src      # decide before markers hide it
             poster = thumb
             if SELFHOST and asset_dir:
-                poster = selfhost_media(thumb, asset_dir, cap) or thumb
-                src = selfhost_media(src, asset_dir, cap) or src
+                poster = selfhost(thumb) or thumb
+                src = selfhost(src) or src
             a.replace_with(flat_video(soup, src, poster, gif))
     for img in soup.find_all("img", src=True):
         src = rewrite_url(img["src"], host)
         if SELFHOST and asset_dir and src.startswith("https://"):
-            marker = selfhost_media(src, asset_dir, cap)
+            marker = selfhost(src)
             if marker:
                 src = marker
         attrs = {"src": src}              # drops nitter's max-width style
         if img.get("alt"):
             attrs["alt"] = img["alt"]
         img.attrs = attrs
-    out = str(soup)
+    out = strip_markers(str(soup), own)
     if is_rt and creator:
         u = html.escape(creator.lstrip("@"))
         out = f'<p>RT <a href="https://x.com/{u}">@{u}</a></p>' + out
