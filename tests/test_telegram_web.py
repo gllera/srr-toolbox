@@ -379,7 +379,10 @@ for bad_id in ["mychan/\u00b2", "mychan/\u0663", "mychan/1.5", "mychan/-1",
 
 BAD_USERS = ["../x", "a/b", "abc",   # "../x" would land in the store's root
               "a" * 33, "#chan", "my-chan",
-             "my.chan", "chan\u00e9l", " mychan", "mychan\n"]
+             "my.chan", "chan\u00e9l", " mychan", "mychan\n",
+             # a username starts with a letter: an all-digit one would name
+             # the account mode's tg/<channel id>/<message id> files
+             "1234", "1103848749", "9chan", "_chan"]
 GOOD_USERS = ["good_name", "chan", "A" * 32, "Mixed_Case_9"]
 
 STORE = tempfile.mkdtemp(prefix="srr-tg-web-test-")

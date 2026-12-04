@@ -84,10 +84,10 @@ Trade-offs vs account mode: public channels with previews enabled only; with
 --selfhost, videos above the preview size limit have no downloadable URL — an
 "open in Telegram" link is emitted instead, and so it is for each photo or video
 of a post the page credits to a username Telegram would not issue (anything but
-4-32 of A-Z a-z 0-9 _: that name names the store file); voice notes, stickers
-and documents are skipped; items carry a different dedup guid than account mode
-(the preview page hides the numeric channel id), so switching an existing feed
-between modes re-imports its backlog once.
+a letter then 3-31 of A-Z a-z 0-9 _: that name names the store file); voice
+notes, stickers and documents are skipped; items carry a different dedup guid
+than account mode (the preview page hides the numeric channel id), so switching
+an existing feed between modes re-imports its backlog once.
 
 MANUAL RUNS (parameters instead of stdin)
 -----------------------------------------
@@ -153,7 +153,7 @@ try:
 except ModuleNotFoundError:
     bs4 = BeautifulSoup = None   # only web (no-account) mode needs it
 
-VERSION = "1.10"
+VERSION = "1.11"
 
 
 # --- config -----------------------------------------------------------------
@@ -761,9 +761,11 @@ BG_URL_RE = re.compile(r"background-image:\s*url\('([^']+)'\)")
 # the post's media files in the store (tg/<user>/<n>.jpg) and the "#/" markers
 # drr (its D201) takes as this command's claim on them. The page is third-party
 # input, so only a username Telegram would issue names a file (any other post
-# keeps no self-hosted media), and only ASCII digits are a post number (any
-# other widget is skipped: the number is the cursor too).
-POST_USER_RE = re.compile(r"[A-Za-z0-9_]{4,32}")
+# keeps no self-hosted media): a letter first, as USERNAME_URL_RE has it, so
+# an all-digit name never names the account mode's tg/<channel id>/<message
+# id> files. Only ASCII digits are a post number (any other widget is
+# skipped: the number is the cursor too).
+POST_USER_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{3,31}")
 POST_ID_RE = re.compile(r"[0-9]{1,18}")
 # In the widget's rich text, <br><br>-runs separate paragraphs (same role as
 # \n\n in the MTProto message text).
