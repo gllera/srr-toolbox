@@ -31,7 +31,10 @@ href that a step's output carries, and the item it read did not, for the
 step's claim on a file in drr's shared asset cache, which drr uploads into
 the article and then deletes (drr D201). The page is the site's, not this
 step's, so every such value in it is removed, after the URLs are turned back
-(a `u=%23...` would turn into one): an in-page anchor keeps its text.
+(a `u=%23...` would turn into one): an in-page anchor keeps its text. And
+since no parser is drr's but drr's, every shape of one left in the page (a
+script's `href="#top"`, an SVG `<use href="#icon">`, an attribute only
+another parser reads) has its "=" written `&#61;`: no parse finds a value.
 
 The step only fetches: picking the article out of the page is drr's
 `#readability source=content`, and removing what it keeps but should not is
@@ -82,8 +85,10 @@ import urllib.request
 
 import html5lib
 from bs4 import BeautifulSoup
+from bs4.dammit import EntitySubstitution
+from bs4.formatter import HTMLFormatter
 
-VERSION = "2.2"
+VERSION = "2.3"
 
 PROXY_DOMAIN = "translate.goog"
 # sl=auto/tl=en is accepted for a page in any language (sl == tl is a 400)
@@ -224,6 +229,30 @@ MARKER_ATTRS = {"img": ("src",), "video": ("src", "poster"), "audio": ("src",),
 # without it holds none, whatever parses it.
 MARKER_SHAPE_RE = re.compile(r"""(?:src|href|poster)\s*=\s*["']?\s*[#&]""", re.I)
 MARKER_PASSES = 4
+# The same shape, past what any parse could read into a "#": "#" itself or a
+# character reference to it ("&#35;", "&#x23;", "&num;"; a numeric one
+# needs no ";" in a value). Group 1 is the "=".
+RAW_MARKER_RE = re.compile(r"""(?:src|href|poster)\s*(=)\s*["']?\s*"""
+                           r"""(?:#|&#0*35(?![0-9])|&#x0*23(?![0-9a-f])|&num;)""", re.I)
+HTML_NS = "http://www.w3.org/1999/xhtml"
+
+
+class PageFormatter(HTMLFormatter):
+    """bs4's "minimal" formatter, but the text of an SVG or MathML <style> or
+    <script> is escaped. bs4 writes the text of every element of those names
+    raw, by name, where a parse of foreign content reads markup, so escaped
+    "</style></svg><select><img src=#…>" came back as live elements, and
+    html5lib's parse dropped the <img> that drr's keeps."""
+
+    def substitute(self, ns):
+        parent = getattr(ns, "parent", None)
+        if (parent is not None and parent.name in self.cdata_containing_tags
+                and parent.namespace not in (None, HTML_NS)):
+            return self.entity_substitution(ns)
+        return super().substitute(ns)
+
+
+PAGE_FORMATTER = PageFormatter(entity_substitution=EntitySubstitution.substitute_xml)
 
 
 def is_marker(value) -> bool:
@@ -253,10 +282,12 @@ def parse_body(content: str):
 
 
 def body_html(body) -> str:
-    """parse_body's <body> -> its contents as HTML."""
+    """parse_body's <body> -> its contents as HTML. The text of every element
+    is escaped, a <style>'s or <script>'s too: html5lib writes those raw by
+    name, an SVG or MathML one's included, where a parse reads markup."""
     body.attrib.clear()
     out = html5lib.serialize(body, tree="etree", quote_attr_values="always",
-                             omit_optional_tags=False)
+                             omit_optional_tags=False, escape_rcdata=True)
     return out[len("<body>"):-len("</body>")]
 
 
@@ -275,21 +306,34 @@ def drop_markers(root) -> bool:
     return dropped
 
 
+def defuse_markers(page: str) -> str:
+    """page with the "=" of every marker shape left in its raw text written
+    "&#61;", wherever it stands: in text it reads the same, and neither drr's
+    parser nor any other then finds a value there."""
+    while True:
+        out = RAW_MARKER_RE.sub(lambda m: m.group(0).replace("=", "&#61;", 1), page)
+        if out == page:
+            return out
+        page = out
+
+
 def strip_markers(page: str) -> str:
     """The page, as clean writes it, checked as drr will read it (parse_body).
     The page is html5lib's serialization already, so it holds only what an
     HTML5 parse saw, but that parse ran with scripting off, and a
-    serialization may parse into what it was not (the text of an SVG <style>
-    is written back unescaped). A page with no marker in drr's parse is
-    returned as it came; else its body, with the markers removed, is parsed
-    again until a parse finds none. Raises ValueError when that does not
-    settle: the step then keeps the teaser."""
+    serialization may parse into what it was not. A page with no marker in
+    drr's parse is returned as it came; else its body, with the markers
+    removed, is parsed again until a parse finds none. Either way, the shapes
+    left in the text are defused (defuse_markers): what a parse other than
+    html5lib's would read differently (an <img> in a <select>) holds none
+    either. Raises ValueError when that does not settle: the step then keeps
+    the teaser."""
     for _ in range(MARKER_PASSES):
         if not MARKER_SHAPE_RE.search(page):
             return page
         body = parse_body(page)
         if not drop_markers(body):
-            return page
+            return defuse_markers(page)
         page = body_html(body)
     raise ValueError("the page keeps parsing into asset markers")
 
@@ -312,7 +356,7 @@ def clean(page, charset=None):
     drop_page_markers(soup)
     if soup.body is None or not soup.body.get_text().strip():
         return None
-    return strip_markers(str(soup))
+    return strip_markers(soup.decode(formatter=PAGE_FORMATTER))
 
 
 def fetch(url: str, cfg: dict):

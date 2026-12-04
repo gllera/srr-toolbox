@@ -10,6 +10,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -147,12 +148,20 @@ check_true("clean: bytes with a declared charset",
 # feed's media.
 
 WALKED = {"img": ("src",), "video": ("src", "poster"), "audio": ("src",), "a": ("href",)}
+# A walked name, "=", then, past spaces and a quote, "#" or a character
+# reference that decodes to it (a numeric one needs no ";" in a value).
+RAW_MARKER_RE = re.compile(
+    r"""(?:src|href|poster)\s*(=)\s*["']?\s*"""
+    r"""(?:#|&#0*35(?![0-9])|&#x0*23(?![0-9a-f])|&num;)""", re.I)
 
 
 def drr_markers(content):
     """The values drr reads as asset markers in content: its parse (HTML5,
     inside <body>, scripting on), the attributes it walks (by local name, so
-    an SVG <a xlink:href> too), a value that starts with "#"."""
+    an SVG <a xlink:href> too), a value that starts with "#". Then, parser-
+    independent, "raw: ..." for every marker shape left in the raw text but
+    those values written name="<value>": html5lib is not drr's parser, and a
+    value only drr's parser reads is still one (an <img> in a <select>)."""
     doc = html5lib.parse("<!DOCTYPE html><body>" + content, treebuilder="etree",
                          namespaceHTMLElements=False, scripting=True)
     found = []
@@ -161,7 +170,9 @@ def drr_markers(content):
             names = WALKED.get(el.tag.rsplit("}", 1)[-1], ())
             found += [v for k, v in el.attrib.items()
                       if k.rsplit("}", 1)[-1] in names and v.startswith("#")]
-    return found
+    return found + ["raw: " + content[m.start():m.end() + 16]
+                    for m in RAW_MARKER_RE.finditer(content)
+                    if not any(content.startswith('="%s"' % v, m.start(1)) for v in found)]
 
 
 def page(body):
@@ -188,7 +199,8 @@ check_true("markers: a link keeps its text, an element its other attributes",
 check_true("markers: absolute and relative URLs are kept",
            'href="https://example.com/a#frag"' in got and 'href="/rel/page"' in got
            and 'href="page.html#frag"' in got and 'src="img/b.png"' in got, got)
-check_true("markers: a #-value drr does not walk is kept", 'href="#icon"' in got, got)
+check_true("markers: a #-value drr does not walk loses its \"=\" too, so no parse reads it",
+           'href&#61;"#icon"' in got and 'href="#icon"' not in got, got)
 check_true("markers: the page keeps its doctype and head",
            got.lower().startswith("<!doctype html>") and "<title>T</title>" in got, got[:60])
 # The page is parsed with scripting off, drr's parse has it on: there,
@@ -199,6 +211,25 @@ check("markers: none from after a <noscript> that looks like a comment", drr_mar
 got = mod.clean(page('<p>text</p><svg><style>&lt;img src="#s"&gt;</style></svg>')) or ""
 check("markers: none from an <img> an SVG <style>'s text turns into", drr_markers(got), [])
 check_true("markers: and the page's text stays", "text" in got, got)
+# An HTML <style> or <script> keeps its text raw, as HTML reads it; only an
+# SVG or MathML one's text is escaped.
+got = mod.clean(page('<p>text</p><style>a > b {}</style><script>if (a < b) f("&amp;")</script>'
+                     '<svg><style>c > d {}</style></svg>')) or ""
+check_true("markers: an HTML <style> or <script> keeps its text raw, a foreign one's is escaped",
+           '<style>a > b {}</style><script>if (a < b) f("&amp;")</script>' in got
+           and "<svg><style>c &gt; d {}</style></svg>" in got, got)
+# html5lib and bs4 wrote the text of a foreign <style> (or <script>,
+# <noscript>) back raw, and html5lib read the result under the old <select>
+# rules, which drop the <img>; drr's parser keeps it.
+got = mod.clean(page('<p>text</p>' + '<svg><style>&lt;/style&gt;&lt;/svg&gt;&lt;select&gt;&lt;img src=#tg/c/1.jpg&gt;</style></svg>')) or ""
+check("markers: none from escaped markup an SVG <style> writes back into a <select>", drr_markers(got), [])
+check_true("markers: the escaped markup an SVG <style> stays text", "<select" not in got, got)
+got = mod.clean(page('<p>text</p>' + '<math><style>&lt;/style&gt;&lt;/math&gt;&lt;select&gt;&lt;a href=#tg/c/1.jpg&gt;x&lt;/a&gt;</style></math>')) or ""
+check("markers: none from escaped markup a MathML <style> writes back into a <select>", drr_markers(got), [])
+check_true("markers: the escaped markup a MathML <style> stays text", "<select" not in got, got)
+got = mod.clean(page('<p>text</p>' + '<svg><noscript>&lt;/noscript&gt;&lt;/svg&gt;&lt;select&gt;&lt;img src=#tg/c/1.jpg&gt;</noscript></svg>')) or ""
+check("markers: none from escaped markup an SVG <noscript> writes back into a <select>", drr_markers(got), [])
+check_true("markers: the escaped markup an SVG <noscript> stays text", "<select" not in got, got)
 
 # --- run_item with a fake fetch ----------------------------------------------
 
@@ -344,7 +375,7 @@ check("protocol: bad JSON exits 0 with nothing on stdout", (p.returncode, p.stdo
 p = run(["--help"], ITEM)
 check_true("protocol: --help on stderr only", p.stdout == "" and "KNOBS" in p.stderr)
 p = run(["--version"], ITEM)
-check("protocol: --version on stderr only", (p.stdout, p.stderr.split()[:2]), ("", ["srr-gtproxy", "2.2"]))
+check("protocol: --version on stderr only", (p.stdout, p.stderr.split()[:2]), ("", ["srr-gtproxy", "2.3"]))
 p = run(["http://example.com/a"], "")
 check_true("manual: a failure exits non-zero", p.returncode != 0 and "https" in p.stderr, p.stderr)
 
