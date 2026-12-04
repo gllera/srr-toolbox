@@ -102,6 +102,25 @@ for inner in ["a<br/><br/>b", "a<br/><br/><br/>b", "<br/>a<br/><br/>b<br/>",
     check_true("no <br><br> in %r" % inner, "<br><br>" not in out, out)
     check_true("no empty <p> in %r" % inner, "<p></p>" not in out, out)
 
+# drr (its D201) takes every "#"-value in an img, video or audio src, a
+# video poster or an a href of an ingest's item for the command's claim on a
+# file in its asset cache, which it uploads and then deletes. The page is
+# the channel's, so a copied one would take another feed's media: a "#" link
+# keeps only its text, and media in the text never comes through.
+check("asset markers: a #-link keeps only its text, raw, spaced or encoded",
+      mod.widget_text_html(text_el('<a href="#intro">x</a> <a href=" #a">y</a> '
+                                   '<a href="&#35;b">z</a> <a href="&num;c"><b>w</b></a>')),
+      "<p>x y z <b>w</b></p>")
+check("asset markers: media in the text never comes through",
+      mod.widget_text_html(text_el('a<img src="#tg/c/1.jpg"><video poster="#p.jpg">'
+                                   '</video><audio src="&#35;a"></audio>b')),
+      "<p>ab</p>")
+check("asset markers: other links are kept",
+      mod.widget_text_html(text_el('<a href="/durov">d</a> <a href="https://example.com/a#f">'
+                                   'e</a> <a href="?q=%23tag">#tag</a>')),
+      '<p><a href="https://t.me/durov">d</a> <a href="https://example.com/a#f">e</a> '
+      '<a href="?q=%23tag">#tag</a></p>')
+
 # Captions (for titles) are the plain text of the cleaned markup.
 check("caption strips markup",
       mod.widget_caption(text_el("<b>Title line</b><br/><br/>body")),

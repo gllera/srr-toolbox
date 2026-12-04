@@ -151,7 +151,7 @@ try:
 except ModuleNotFoundError:
     bs4 = BeautifulSoup = None   # only web (no-account) mode needs it
 
-VERSION = "1.8"
+VERSION = "1.9"
 
 
 # --- config -----------------------------------------------------------------
@@ -793,7 +793,8 @@ def _abs_href(href):
 
 def _clean_rich(node, out):
     """Rebuild t.me rich text keeping only allowlisted markup. Emoji <i> wrappers
-    (and <tg-emoji>) collapse to the plain emoji character; unknown tags unwrap."""
+    (and <tg-emoji>) collapse to the plain emoji character; unknown tags unwrap;
+    a link whose href starts with "#" keeps only its text."""
     for child in node.children:
         if isinstance(child, bs4.Comment):
             continue
@@ -809,6 +810,11 @@ def _clean_rich(node, out):
             out.append(htmllib.escape(child.get_text()))
         elif name == "a":
             href = _abs_href((child.get("href") or "").strip())
+            if href.startswith("#"):
+                # drr would take it for this script's claim on a file in its
+                # asset cache, which it uploads and deletes (drr D201): the
+                # page's value is the channel's, never the script's.
+                href = ""
             inner = []
             _clean_rich(child, inner)
             body = "".join(inner) or htmllib.escape(href)
