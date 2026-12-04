@@ -13,6 +13,8 @@ import os
 import subprocess
 import sys
 
+import html5lib
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "..", "bin", "srr-gtproxy")
 
@@ -134,6 +136,69 @@ check("clean: a page with no text is none",
       mod.clean("<html><head><title>T</title></head><body> <img src=x> </body></html>"), None)
 check_true("clean: bytes with a declared charset",
            "café" in (mod.clean("<p>café</p>".encode("latin-1"), charset="iso-8859-1") or ""))
+
+# --- asset markers (drr D201) ------------------------------------------------
+#
+# drr takes every "#"-value in an img, video or audio src, a video poster or
+# an a href of a step's output that the item it read did not hold for the
+# step's claim on a file in its asset cache, which it uploads into the
+# article and then deletes. The page is the site's, not the step's, so no
+# such value may reach drr: a copied "#tg/chan/1.jpg" would take another
+# feed's media.
+
+WALKED = {"img": ("src",), "video": ("src", "poster"), "audio": ("src",), "a": ("href",)}
+
+
+def drr_markers(content):
+    """The values drr reads as asset markers in content: its parse (HTML5,
+    inside <body>, scripting on), the attributes it walks (by local name, so
+    an SVG <a xlink:href> too), a value that starts with "#"."""
+    doc = html5lib.parse("<!DOCTYPE html><body>" + content, treebuilder="etree",
+                         namespaceHTMLElements=False, scripting=True)
+    found = []
+    for el in doc.find("body").iter():
+        if isinstance(el.tag, str):
+            names = WALKED.get(el.tag.rsplit("}", 1)[-1], ())
+            found += [v for k, v in el.attrib.items()
+                      if k.rsplit("}", 1)[-1] in names and v.startswith("#")]
+    return found
+
+
+def page(body):
+    return ("<!DOCTYPE html><html><head><title>T</title></head><body><article>"
+            + body + "</article></body></html>")
+
+
+MARKED = page(
+    '<p><a href="#intro">skip</a> <img src="#tg/c/1.jpg" alt="x"> <img src=" #a">'
+    ' <video poster="#p.jpg" src="https://example.com/v.mp4"></video>'
+    ' <audio src="&#35;a"></audio>'
+    ' <img src="https://translate.google.com/website?sl=auto&amp;u=%23tg/c/2.jpg">'
+    ' <svg><a xlink:href="#x"><text>t</text></a><use href="#icon"></use></svg>'
+    ' <a href="https://example.com/a#frag">a</a> <a href="/rel/page">b</a>'
+    ' <a href="page.html#frag">c</a> <img src="img/b.png"></p>')
+got = mod.clean(MARKED) or ""
+check("markers: none reach drr", drr_markers(got), [])
+check_true("markers: no #-value in a walked attribute, leading spaces or not",
+           "#intro" not in got and "#tg/" not in got and "#a" not in got
+           and "#p.jpg" not in got and '"#x"' not in got, got)
+check_true("markers: a link keeps its text, an element its other attributes",
+           "<a>skip</a>" in got and '<img alt="x"/>' in got
+           and '<video src="https://example.com/v.mp4"></video>' in got, got)
+check_true("markers: absolute and relative URLs are kept",
+           'href="https://example.com/a#frag"' in got and 'href="/rel/page"' in got
+           and 'href="page.html#frag"' in got and 'src="img/b.png"' in got, got)
+check_true("markers: a #-value drr does not walk is kept", 'href="#icon"' in got, got)
+check_true("markers: the page keeps its doctype and head",
+           got.lower().startswith("<!doctype html>") and "<title>T</title>" in got, got[:60])
+# The page is parsed with scripting off, drr's parse has it on: there,
+# <noscript> is raw text, so the comment does not hide the <img> after it.
+got = mod.clean(page('<p>text</p><noscript><!--</noscript><img src="#n">--></noscript>')) or ""
+check("markers: none from after a <noscript> that looks like a comment", drr_markers(got), [])
+# Text in an SVG <style> is written back unescaped and parses into an <img>.
+got = mod.clean(page('<p>text</p><svg><style>&lt;img src="#s"&gt;</style></svg>')) or ""
+check("markers: none from an <img> an SVG <style>'s text turns into", drr_markers(got), [])
+check_true("markers: and the page's text stays", "text" in got, got)
 
 # --- run_item with a fake fetch ----------------------------------------------
 
@@ -279,7 +344,7 @@ check("protocol: bad JSON exits 0 with nothing on stdout", (p.returncode, p.stdo
 p = run(["--help"], ITEM)
 check_true("protocol: --help on stderr only", p.stdout == "" and "KNOBS" in p.stderr)
 p = run(["--version"], ITEM)
-check("protocol: --version on stderr only", (p.stdout, p.stderr.split()[:2]), ("", ["srr-gtproxy", "2.1"]))
+check("protocol: --version on stderr only", (p.stdout, p.stderr.split()[:2]), ("", ["srr-gtproxy", "2.2"]))
 p = run(["http://example.com/a"], "")
 check_true("manual: a failure exits non-zero", p.returncode != 0 and "https" in p.stderr, p.stderr)
 

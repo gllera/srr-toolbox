@@ -26,6 +26,13 @@ URL it rewrote back into the original (`translate.google.com/website?...&u=<url>
 to <url>, `<host>.translate.goog` to <host> without its `_x_tr_*` parameters)
 and makes the whole page the item's content. Only https links are read.
 
+drr takes a "#"-value in an img, video or audio src, a video poster or an a
+href that a step's output carries, and the item it read did not, for the
+step's claim on a file in drr's shared asset cache, which drr uploads into
+the article and then deletes (drr D201). The page is the site's, not this
+step's, so every such value in it is removed, after the URLs are turned back
+(a `u=%23...` would turn into one): an in-page anchor keeps its text.
+
 The step only fetches: picking the article out of the page is drr's
 `#readability source=content`, and removing what it keeps but should not is
 `#strip`, so a feed opts in with
@@ -66,15 +73,17 @@ the whole page in its content. To see what a feed would store, preview the
 whole pipe: drr preview <feed url> -p srr-gtproxy -p '#readability ...' ...
 """
 import json
+import re
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
+import html5lib
 from bs4 import BeautifulSoup
 
-VERSION = "2.1"
+VERSION = "2.2"
 
 PROXY_DOMAIN = "translate.goog"
 # sl=auto/tl=en is accepted for a page in any language (sl == tl is a 400)
@@ -205,10 +214,91 @@ def has_proxy_url(value: str) -> bool:
     return PROXY_DOMAIN in value or "translate.google.com" in value
 
 
+# --- asset markers -------------------------------------------------------------
+
+# The attributes drr reads asset markers from, by element (drr D201).
+MARKER_ATTRS = {"img": ("src",), "video": ("src", "poster"), "audio": ("src",),
+                "a": ("href",)}
+# The raw shape every such value has: one of those names, "=", then, past
+# spaces and a quote, "#" or a character reference ("&#35;", "&num;"). HTML
+# without it holds none, whatever parses it.
+MARKER_SHAPE_RE = re.compile(r"""(?:src|href|poster)\s*=\s*["']?\s*[#&]""", re.I)
+MARKER_PASSES = 4
+
+
+def is_marker(value) -> bool:
+    """Whether drr would read value as an asset marker, or would once its
+    leading spaces were gone (drr does not trim them)."""
+    return isinstance(value, str) and value.lstrip().startswith("#")
+
+
+def drop_page_markers(soup) -> None:
+    """Remove from the page's soup every attribute drr would read as an asset
+    marker. Names are matched by their local part, as drr does, so an SVG
+    <a xlink:href> is one."""
+    for tag in soup.find_all(list(MARKER_ATTRS)):
+        names = MARKER_ATTRS[tag.name]
+        for key in [k for k in tag.attrs if k.rsplit(":", 1)[-1] in names]:
+            if is_marker(tag[key]):
+                del tag[key]
+
+
+def parse_body(content: str):
+    """content parsed as drr parses an item's content: by HTML5's rules, in
+    standards mode, inside <body> from the first byte, scripting on (so a
+    <noscript> is raw text). -> the html5lib etree <body>."""
+    doc = html5lib.parse("<!DOCTYPE html><body>" + content, treebuilder="etree",
+                         namespaceHTMLElements=False, scripting=True)
+    return doc.find("body")
+
+
+def body_html(body) -> str:
+    """parse_body's <body> -> its contents as HTML."""
+    body.attrib.clear()
+    out = html5lib.serialize(body, tree="etree", quote_attr_values="always",
+                             omit_optional_tags=False)
+    return out[len("<body>"):-len("</body>")]
+
+
+def drop_markers(root) -> bool:
+    """drop_page_markers over an html5lib etree, whose names are "{ns}name";
+    True when one went."""
+    dropped = False
+    for el in root.iter():
+        if not isinstance(el.tag, str):    # a comment
+            continue
+        names = MARKER_ATTRS.get(el.tag.rsplit("}", 1)[-1], ())
+        for key in [k for k in el.attrib if k.rsplit("}", 1)[-1] in names]:
+            if is_marker(el.attrib[key]):
+                del el.attrib[key]
+                dropped = True
+    return dropped
+
+
+def strip_markers(page: str) -> str:
+    """The page, as clean writes it, checked as drr will read it (parse_body).
+    The page is html5lib's serialization already, so it holds only what an
+    HTML5 parse saw, but that parse ran with scripting off, and a
+    serialization may parse into what it was not (the text of an SVG <style>
+    is written back unescaped). A page with no marker in drr's parse is
+    returned as it came; else its body, with the markers removed, is parsed
+    again until a parse finds none. Raises ValueError when that does not
+    settle: the step then keeps the teaser."""
+    for _ in range(MARKER_PASSES):
+        if not MARKER_SHAPE_RE.search(page):
+            return page
+        body = parse_body(page)
+        if not drop_markers(body):
+            return page
+        page = body_html(body)
+    raise ValueError("the page keeps parsing into asset markers")
+
+
 def clean(page, charset=None):
     """The page as the site serves it (bytes in `charset`, else detected; or
-    str): the proxy's additions removed and its URLs turned back into the
-    originals. None when its body has no text."""
+    str): the proxy's additions removed, its URLs turned back into the
+    originals and the asset markers drr would take removed. None when its
+    body has no text."""
     if isinstance(page, bytes) and charset:
         soup = BeautifulSoup(page, "html5lib", from_encoding=charset)
     else:
@@ -219,9 +309,10 @@ def clean(page, charset=None):
         for a, v in tag.attrs.items():
             if isinstance(v, str) and has_proxy_url(v):
                 tag[a] = unwrap_srcset(v) if a in SRCSET_ATTRS else unwrap_url(v)
+    drop_page_markers(soup)
     if soup.body is None or not soup.body.get_text().strip():
         return None
-    return str(soup)
+    return strip_markers(str(soup))
 
 
 def fetch(url: str, cfg: dict):
