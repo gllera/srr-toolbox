@@ -153,7 +153,7 @@ try:
 except ModuleNotFoundError:
     bs4 = BeautifulSoup = None   # only web (no-account) mode needs it
 
-VERSION = "1.11"
+VERSION = "1.12"
 
 
 # --- config -----------------------------------------------------------------
@@ -771,6 +771,24 @@ POST_ID_RE = re.compile(r"[0-9]{1,18}")
 # \n\n in the MTProto message text).
 BR_PARA_RE = re.compile(r"(?:\s*<br>\s*){2,}")
 KEEP_TAGS = {"b", "strong", "i", "em", "u", "s", "del", "code", "pre"}
+# The raw shape of a value drr reads as an asset marker (drr D201): a walked
+# name, "=", then, past spaces and a quote, "#" or a character reference to
+# it ("&#35;", "&#x23;", "&num;"; a numeric one needs no ";" in a value).
+# Group 1 is the "=".
+RAW_MARKER_RE = re.compile(r"""(?:src|href|poster)\s*(=)\s*["']?\s*"""
+                           r"""(?:#|&#0*35(?![0-9])|&#x0*23(?![0-9a-f])|&num;)""", re.I)
+
+
+def defuse_markers(text_html):
+    """text_html with the "=" of every marker shape left in it written
+    "&#61;". The post's text is escaped, so a shape there is text to a parse
+    that reads it as text; written so, it reads the same, and no parse finds
+    a value there."""
+    while True:
+        out = RAW_MARKER_RE.sub(lambda m: m.group(0).replace("=", "&#61;", 1), text_html)
+        if out == text_html:
+            return out
+        text_html = out
 
 
 def web_username(url):
@@ -855,7 +873,7 @@ def widget_text_html(text_el):
         para = re.sub(r"^(?:\s*<br>\s*)+|(?:\s*<br>\s*)+$", "", para).strip()
         if para:
             parts.append("<p>%s</p>" % para)
-    return "".join(parts)
+    return defuse_markers("".join(parts))
 
 
 def widget_caption(text_el):

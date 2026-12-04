@@ -121,6 +121,19 @@ check("asset markers: other links are kept",
       '<p><a href="https://t.me/durov">d</a> <a href="https://example.com/a#f">e</a> '
       '<a href="?q=%23tag">#tag</a></p>')
 
+# A marker's shape that stays text (a quoted tag, raw text html.parser kept)
+# is no value to a parse that reads the text as text; to another one it
+# could be. Its "=" is written &#61;, so the text reads the same.
+check("asset markers: a shape left in the text has its \"=\" defused",
+      mod.widget_text_html(text_el('use &lt;img src=#x&gt;, not &lt;a href="#y"&gt; '
+                                   'or &lt;a href=&amp;#35;z&gt;')),
+      # a quote written &quot; or a "#" written &amp;#35; is no marker's start
+      '<p>use &lt;img src&#61;#x&gt;, not &lt;a href=&quot;#y&quot;&gt; '
+      'or &lt;a href=&amp;#35;z&gt;</p>')
+check("asset markers: a link's own text with a shape is defused too",
+      mod.widget_text_html(text_el('<a href="https://example.com/">src=#z</a>')),
+      '<p><a href="https://example.com/">src&#61;#z</a></p>')
+
 # Captions (for titles) are the plain text of the cleaned markup.
 check("caption strips markup",
       mod.widget_caption(text_el("<b>Title line</b><br/><br/>body")),
