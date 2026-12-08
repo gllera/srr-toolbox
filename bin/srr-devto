@@ -66,11 +66,12 @@ PRIVATE ADDRESSES — --allow-private-fetch
 Every request goes to dev.to, but a redirect could lead anywhere, and a
 resolver could answer dev.to with a local address: like every script here
 that fetches, this one connects to public addresses only, every redirect hop
-included, and refuses a host that resolves to a loopback, private,
-link-local or otherwise reserved address (the set drr's own fetcher
-refuses). A refused listing fails the run with a message naming the host and
+included. A host's loopback, private, link-local or otherwise reserved
+addresses (the set drr's own fetcher refuses) are never connected to, and a
+host with no other address is refused, as is a redirect to anything but
+http(s). A refused listing fails the run with a message naming the host and
 the address; a refused body stops the batch like any other failure.
---allow-private-fetch lifts the check, as it does in drr.
+--allow-private-fetch lifts the address check, as it does in drr.
 
 MANUAL RUNS (parameters instead of stdin)
 -----------------------------------------

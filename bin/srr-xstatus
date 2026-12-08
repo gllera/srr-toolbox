@@ -65,11 +65,12 @@ PRIVATE ADDRESSES
 -----------------
 The endpoint is X's public one unless --endpoint names another, and either
 can redirect anywhere: like every script here that fetches, this step
-connects to public addresses only, every redirect hop included, and refuses
-a host that resolves to a loopback, private, link-local or otherwise
-reserved address (the set drr's own fetcher refuses). A refusal leaves the
-stub as it was, as any other failure does, and names the host and the
-address on stderr. An --endpoint on your own network needs
+connects to public addresses only, every redirect hop included. A host's
+loopback, private, link-local or otherwise reserved addresses (the set drr's
+own fetcher refuses) are never connected to, and a host with no other
+address is refused, as is a redirect to anything but http(s). A refusal
+leaves the stub as it was, as any other failure does, and names the host and
+the address on stderr. An --endpoint on your own network needs
 --allow-private-fetch, the opt-out drr's own fetcher takes.
 
 MANUAL RUNS (a URL instead of stdin)

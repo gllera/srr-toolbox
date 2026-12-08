@@ -12,13 +12,15 @@ agree on what "private" means.
 
 HOW AN ADDRESS IS CHECKED
 -------------------------
-Every connection resolves its host once and is refused when ANY address the
-name resolves to is blocked; it then connects to one of those checked
-addresses, the IP itself, never the name again. A DNS answer that changes
-between the check and the connect (rebinding) therefore cannot slip a
-private address past it. TLS still sends SNI for, and verifies the
-certificate against, the URL's host name, and the Host header is the URL's.
-Each redirect hop is a connection of its own, so every hop is checked.
+Every connection resolves its host once and drops each answer that is
+blocked, as drr's dialer refuses each private address it is about to dial
+and moves on to the next one. It connects only to an answer that passed,
+the IP itself, never the name again, and is refused when none is left. A
+DNS answer that changes between the check and the connect (rebinding)
+therefore cannot slip a private address past it. TLS still sends SNI for,
+and verifies the certificate against, the URL's host name, and the Host
+header is the URL's. Each redirect hop is a connection of its own, so every
+hop is checked.
 
   * urllib: urlopen() opens through an opener whose HTTP and HTTPS
     connections connect through create_connection() below. It speaks http(s)
@@ -56,8 +58,6 @@ WHAT IT DOES NOT COVER
   * A request made some other way: srr-tts's voice download is covered only
     while piper calls urllib.request.urlopen (install() swaps its opener),
     and srr-telegram's account mode speaks MTProto to Telegram's servers.
-  * A host with a public and a private answer is refused whole, where drr's
-    dialer would try the public one: stricter, never looser.
   * An IPv4-compatible ::a.b.c.d is in neither set, as in drr; Linux does not
     route it to the IPv4 host.
   * A refused media URL stays in the content as a hotlink: the reader's
@@ -195,25 +195,41 @@ def describe(exc) -> str:
 
 # ---------------------------------------------------------------- connecting
 
+def _blocked_answer(sa):
+    """None for a getaddrinfo socket address the guard connects to, else
+    (the address as named, why it is refused)."""
+    try:
+        ip = ipaddress.ip_address(sa[0])
+    except ValueError:
+        return sa[0], "not an IP address"
+    if blocked_ip(ip):
+        return str(ip), "not a public address"
+    return None
+
+
 def checked_addresses(host, port):
-    """getaddrinfo's TCP answers for host, raising Refused when any of them
-    is a blocked address."""
-    infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
-    for *_, sa in infos:
-        try:
-            ip = ipaddress.ip_address(sa[0])
-        except ValueError:
-            raise Refused(host, sa[0], "not an IP address") from None
-        if blocked_ip(ip):
-            raise Refused(host, ip)
-    return infos
+    """getaddrinfo's TCP answers for host that are not blocked, in its order.
+    Raises Refused, naming the first blocked answer, when none is left."""
+    allowed, refused = [], None
+    for info in socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM):
+        bad = _blocked_answer(info[4])
+        if bad is None:
+            allowed.append(info)
+        elif refused is None:
+            refused = bad
+    if not allowed:
+        if refused is None:
+            raise OSError("%s: no address to connect to" % host)
+        raise Refused(host, *refused)
+    return allowed
 
 
 def create_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT,
                       source_address=None):
     """socket.create_connection, connecting only to checked addresses: the
-    host is resolved once (checked_addresses) and each answer is tried in
-    turn by its own socket address, so nothing resolves the name again."""
+    host is resolved once (checked_addresses) and each answer that passed is
+    tried in turn by its own socket address, so nothing resolves the name
+    again."""
     host, port = address[:2]
     if ALLOW_PRIVATE:
         return socket.create_connection(address, timeout, source_address)
@@ -232,7 +248,7 @@ def create_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT,
             err = e
             if sock is not None:
                 sock.close()
-    raise err if err is not None else OSError("%s: no address to connect to" % host)
+    raise err
 
 
 # ---------------------------------------------------------------- urllib

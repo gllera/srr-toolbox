@@ -93,13 +93,14 @@ PRIVATE ADDRESSES — --allow-private-fetch (web mode)
 ----------------------------------------------------
 The web mode's requests (t.me's preview pages and, with --selfhost, the media
 URLs those pages name) go to public addresses only, every redirect hop
-included: a host that resolves to a loopback, private, link-local or
-otherwise reserved address (the set drr's own fetcher refuses) is refused. A
-refused page fails the run with a message naming the host and the address;
-a refused media file becomes the "open in Telegram" link a failed download
-leaves. --allow-private-fetch lifts the check, as it does in drr. The
-account mode speaks MTProto to Telegram's own servers and fetches no URL, so
-the flag changes nothing there.
+included: a host's loopback, private, link-local or otherwise reserved
+addresses (the set drr's own fetcher refuses) are never connected to, and a
+host with no other address is refused, as is a redirect to anything but
+http(s). A refused page fails the run with a message naming the host and
+the address; a refused media file becomes the "open in Telegram" link a
+failed download leaves. --allow-private-fetch lifts the address check, as it
+does in drr. The account mode speaks MTProto to Telegram's own servers and
+fetches no URL, so the flag changes nothing there.
 
 MANUAL RUNS (parameters instead of stdin)
 -----------------------------------------

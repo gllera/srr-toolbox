@@ -107,11 +107,12 @@ KNOBS
                             The download (piper's, from Hugging Face) goes
                             to public addresses only, every redirect hop
                             included, like every fetch in this toolbox: a
-                            host resolving to a loopback, private,
-                            link-local or otherwise reserved address (the set
-                            drr's own fetcher refuses) is refused, and the
-                            item passes through unchanged, as on any
-                            download failure.
+                            host's loopback, private, link-local or otherwise
+                            reserved addresses (the set drr's own fetcher
+                            refuses) are never connected to, and a host with
+                            no other address is refused, as is a redirect to
+                            anything but http(s); the item then passes
+                            through unchanged, as on any download failure.
 
 MANUAL RUNS (parameters instead of stdin)
 -----------------------------------------

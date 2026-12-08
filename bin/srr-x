@@ -119,12 +119,13 @@ PRIVATE ADDRESSES — --allow-private-fetch
 -----------------------------------------
 Every request (the instance's RSS, the syndication lookups, the media
 downloads) goes to public addresses only, every redirect hop included: a
-host that resolves to a loopback, private, link-local or otherwise reserved
-address (the set drr's own fetcher refuses) is refused. A refused feed fails
-the run with a message naming the host and the address; a refused media
-file stays hotlinked, as one that fails to download does, without turning
-the other downloads off. An instance on your own network needs the same
-opt-out drr's fetcher takes:
+host's loopback, private, link-local or otherwise reserved addresses (the
+set drr's own fetcher refuses) are never connected to, and a host with no
+other address is refused. A refused feed fails the run with a message
+naming the host and the address; a refused media file (a private host, or a
+redirect to anything but http(s)) stays hotlinked, as one that fails to
+download does, without turning the other downloads off. An instance on your
+own network needs the same opt-out drr's fetcher takes:
 
   srr feed add ... -i "srr-x --allow-private-fetch --instance http://nitter.home.example"
 

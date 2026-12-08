@@ -40,12 +40,13 @@ javascript:, a relative URL) is dropped, leaving the image without a source.
 PRIVATE ADDRESSES — --allow-private-fetch
 -----------------------------------------
 Every request (the feed, the thumbnail probes and downloads) goes to public
-addresses only, every redirect hop included: a host that resolves to a
-loopback, private, link-local or otherwise reserved address (the set drr's
-own fetcher refuses) is refused. A refused feed fails the run with a message
-naming the host and the address; a refused thumbnail is treated as a
-missing size, and the item falls back to its hotlink. A feed on your own
-network needs the same opt-out drr's fetcher takes:
+addresses only, every redirect hop included: a host's loopback, private,
+link-local or otherwise reserved addresses (the set drr's own fetcher
+refuses) are never connected to, and a host with no other address is
+refused, as is a redirect to anything but http(s). A refused feed fails the
+run with a message naming the host and the address; a refused thumbnail is
+treated as a missing size, and the item falls back to its hotlink. A feed on
+your own network needs the same opt-out drr's fetcher takes:
 
   srr feed add ... -i "srr-youtube --allow-private-fetch"
 

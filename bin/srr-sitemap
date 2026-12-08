@@ -51,13 +51,17 @@ capped at the request's `max_size` (what srr sends; 5 MB on a manual run).
 PRIVATE ADDRESSES — --allow-private-fetch
 -----------------------------------------
 Sitemaps and pages are fetched from public addresses only, every redirect
-hop included: a host that resolves to a loopback, private, link-local or
-otherwise reserved address (the set drr's own fetcher refuses) is refused.
-A refused sitemap fails the run with a message naming the host and the
-address; a refused child sitemap is skipped like one that fails to
-download, and a refused page is skipped for good, like a 404 (retrying it
-would stop every batch there). A site on your own network needs the same
-opt-out drr's fetcher takes:
+hop included: a host's loopback, private, link-local or otherwise reserved
+addresses (the set drr's own fetcher refuses) are never connected to, and a
+host with no other address is refused, as is a redirect to anything but
+http(s). A refused sitemap fails the run with a message naming the host and
+the address; a refused child sitemap is skipped like one that fails to
+download. A refused page is skipped for good, like a 404 (retrying it would
+stop every batch there), unless its host answered at a public address
+earlier in the same run (the sitemap's own host, as a rule): then the
+answer changed under the run, so the batch stops there and the page is
+retried next run, as after any other passing failure. A site on your own
+network needs the same opt-out drr's fetcher takes:
 
   drr feed add ... -i "srr-sitemap --allow-private-fetch --match /posts/"
 
@@ -84,7 +88,7 @@ from parameters and the result is pretty-printed:
   --max-asset-size <bytes>  accepted for contract symmetry; unused
   --allow-private-fetch     fetch from private addresses too (see above)
 """
-import os, sys, re, json, html, gzip, zlib, urllib.request, urllib.error, http.client
+import os, sys, re, json, html, gzip, zlib, urllib.parse, urllib.request, urllib.error, http.client
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
@@ -165,12 +169,19 @@ def rfc3339(d) -> str:
 
 # ---------------------------------------------------------------- HTTP
 
+# The hosts this run has fetched from (the request's and the final URL's):
+# each answered at a public address moments ago, so a page refused at one of
+# them met a DNS answer that changed under the run, not a private host.
+REACHED = set()
+
+
 def fetch_bytes(url: str, cap: int):
     """GET url, gzip accepted, -> (body bytes, final url). Raises
     urllib.error.HTTPError / URLError / OSError on failure, URLError for a
-    URL that is not http(s) and for a private address (netguard; its reason
-    is a netguard.Refused). The body is cut at cap bytes, before and after
-    gzip decoding."""
+    URL that is not http(s) and for a private address or a redirect to
+    anything but http(s) (netguard; its reason is a netguard.Refused). The
+    body is cut at cap bytes, before and after gzip decoding. Adds the
+    hosts it reached to REACHED."""
     if not is_http(url):
         raise urllib.error.URLError(f"not an http(s) URL: {url[:80]!r}")
     hdr = {"User-Agent": OPTS["ua"], "Accept-Encoding": "gzip",
@@ -182,6 +193,7 @@ def fetch_bytes(url: str, cap: int):
         enc = (r.headers.get("Content-Encoding") or "").lower()
     if enc == "gzip" or raw[:2] == b"\x1f\x8b":
         raw = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(raw, cap)
+    REACHED.update(h for h in (urllib.parse.urlsplit(u).hostname for u in (url, final)) if h)
     return raw, final
 
 
@@ -383,8 +395,9 @@ class BatchStopped(Exception):
 
 def fetch_page(loc: str, cap: int):
     """-> page bytes, or None for a page skipped for good: gone (404/410),
-    or at a private address (netguard), which a retry would refuse again.
-    Raises BatchStopped on any other failure."""
+    at a host with no public address or redirecting to anything but http(s)
+    (netguard), which a retry would refuse again. Raises BatchStopped on any
+    other failure, a refusal at a host this run reached (REACHED) included."""
     try:
         body, _ = fetch_bytes(loc, cap)
         return body
@@ -396,8 +409,13 @@ def fetch_page(loc: str, cap: int):
     except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
         refused = netguard.refusal(e)
         if refused is not None:
-            log(f"page {loc}: {refused}; skipped")
-            return None
+            if (isinstance(refused, netguard.RefusedRedirect)
+                    or (refused.host or "").lower() not in REACHED):
+                log(f"page {loc}: {refused}; skipped")
+                return None
+            raise BatchStopped(f"{refused}; {refused.host} answered at a public "
+                               f"address earlier in this run, so the page is retried "
+                               f"next run") from e
         raise BatchStopped(str(e)) from e
 
 
@@ -406,6 +424,7 @@ def fetch_page(loc: str, cap: int):
 def run_ingest(req):
     cap = int(req.get("max_size") or 0) or DEFAULT_MAX_SIZE
     watermark = parse_instant(req.get("etag"))
+    REACHED.clear()
     if req.get("etag") and watermark is None:
         log(f"etag {req['etag']!r} is not an instant; starting from scratch")
     entries = collect_entries(req["url"], cap)

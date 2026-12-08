@@ -238,6 +238,14 @@ def urllib_get(url):
         return r.read()
 
 
+def urllib_try(url):
+    """The body, or the failure's one-line message."""
+    try:
+        return urllib_get(url)
+    except urllib.error.URLError as e:
+        return g.describe(e)
+
+
 def urllib_refusal(url):
     try:
         urllib_get(url)
@@ -286,10 +294,17 @@ check("urllib: a rebinding name connects to the address it was checked at",
       urllib_get("http://rebind.example:%d/ok" % P), b"public")
 check("urllib: resolved once", LOOKUPS, ["rebind.example"])
 check("urllib: the loopback twin never asked", len(target.hits), n)
-DNS["mixed.example"] = answers(["127.0.0.2", "127.0.0.1"])
-r = urllib_refusal("http://mixed.example:%d/ok" % P)
-check_true("urllib: one private answer among public ones refuses the name",
-           r is not None and r.address == "127.0.0.1", r)
+
+# Like drr's dialer: a blocked answer is dropped, an allowed one is used, and
+# only a name with no allowed answer is refused, naming its first blocked one.
+DNS["mixed.example"] = answers(["127.0.0.1", "127.0.0.2"])
+check("urllib: a name with a private and a public answer reaches the public one",
+      urllib_try("http://mixed.example:%d/ok" % P), b"public")
+check("urllib: never the private one", len(target.hits), n)
+DNS["private.example"] = answers(["10.0.0.1", "127.0.0.1"])
+r = urllib_refusal("http://private.example:%d/ok" % P)
+check_true("urllib: a name with private answers only is refused, naming the first",
+           r is not None and (r.host, r.address) == ("private.example", "10.0.0.1"), r)
 
 # The environment's proxy is not used: through one, the guard would see the
 # proxy's address, never the destination's.
@@ -349,6 +364,17 @@ with client() as c:
           c.get("http://rebind.example:%d/ok" % P).content, b"public")
 check("httpx: resolved once", LOOKUPS, ["rebind.example"])
 check("httpx: the loopback twin never asked", len(target.hits), n)
+DNS["mixed.example"] = answers(["127.0.0.1", "127.0.0.2"])
+with client() as c:
+    try:
+        got = c.get("http://mixed.example:%d/ok" % P).content
+    except httpx.HTTPError as e:
+        got = g.describe(e)
+    check("httpx: a name with a private and a public answer reaches the public one", got, b"public")
+check("httpx: never the private one", len(target.hits), n)
+r = httpx_refusal("http://private.example:%d/ok" % P)
+check_true("httpx: a name with private answers only is refused, naming the first",
+           r is not None and (r.host, r.address) == ("private.example", "10.0.0.1"), r)
 with client() as c:
     try:
         c.get(ORIGIN + "/ftp")
@@ -430,8 +456,9 @@ p = run("srr-sitemap", ["--allow-private-fetch", TARGET + "/sitemap.xml"])
 check_true("sitemap --allow-private-fetch: by hand too",
            p.returncode == 0 and "Local page" in p.stdout, p.stderr[-600:])
 
-# A refused page is skipped for good, like a 404: the batch goes on and the
-# watermark passes it (a retry would refuse it again and stop every batch).
+# A page at a host with no public address is skipped for good, like a 404:
+# the batch goes on and the watermark passes it (a retry would refuse it
+# again and stop every batch).
 public_origin(True)
 ORIGIN_ROUTES["/mixed.xml"] = (200, {}, (
     '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
@@ -452,6 +479,35 @@ check("sitemap: the watermark passes the refused page", out["etag"], "2099-01-02
 check_true("sitemap: and says why, naming the address",
            "refusing 127.0.0.1" in err.getvalue() and "skipped" in err.getvalue(), err.getvalue())
 check("sitemap: the refused page never asked", len(target.hits), n)
+
+# A page refused at a host this run reached at a public address (the
+# sitemap's own) met a DNS answer that changed under the run: the batch
+# stops there and the watermark stays before it, so the next run retries it.
+FLIP = "http://flip.example:%d" % P
+ORIGIN_ROUTES["/flip.xml"] = (200, {}, (
+    '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+    '<url><loc>%s/page</loc><lastmod>2099-01-01T00:00:00Z</lastmod></url>'
+    '<url><loc>%s/page2</loc><lastmod>2099-01-02T00:00:00Z</lastmod></url></urlset>'
+    % (FLIP, FLIP)).encode())
+DNS["flip.example"] = answers(["127.0.0.2"], ["127.0.0.2"], ["127.0.0.1"])
+err = io.StringIO()
+with contextlib.redirect_stderr(err):
+    out = sm.run_ingest({"url": FLIP + "/flip.xml"})
+check("sitemap: a page refused at a host the run reached stops the batch there",
+      [i["link"] for i in out["items"]], [FLIP + "/page"])
+check("sitemap: the watermark stays before it", out["etag"], "2099-01-01T00:00:00.000Z")
+check_true("sitemap: and says it is retried next run",
+           "refusing flip.example" in err.getvalue() and "retried next run" in err.getvalue(),
+           err.getvalue())
+DNS["flip.example"] = answers(["127.0.0.2"], ["127.0.0.1"])
+try:
+    with contextlib.redirect_stderr(io.StringIO()):
+        sm.run_ingest({"url": FLIP + "/flip.xml"})
+    check_true("sitemap: with nothing before it, the run fails (the feed records why)", False)
+except sm.BatchStopped as e:
+    check_true("sitemap: with nothing before it, the run fails (the feed records why)",
+               "refusing flip.example" in str(e) and "retried next run" in str(e), e)
+check("sitemap: the private answer never asked", len(target.hits), n)
 
 # A page redirecting to ftp: is skipped for good, even at a host the run
 # reached: the redirect is the page's, and a retry would meet it again.

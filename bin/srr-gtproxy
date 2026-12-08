@@ -73,11 +73,12 @@ PRIVATE ADDRESSES
 -----------------
 The request goes to Google's proxy host, but its redirects could lead
 anywhere: like every script here that fetches, this step connects to public
-addresses only, every redirect hop included, and refuses a host that
-resolves to a loopback, private, link-local or otherwise reserved address
-(the set drr's own fetcher refuses). A refusal keeps the item as it came,
-as any other failure does, and names the host and the address on stderr.
---allow-private-fetch lifts the check, as it does in drr.
+addresses only, every redirect hop included. A host's loopback, private,
+link-local or otherwise reserved addresses (the set drr's own fetcher
+refuses) are never connected to, and a host with no other address is
+refused, as is a redirect to anything but http(s). A refusal keeps the item
+as it came, as any other failure does, and names the host and the address
+on stderr. --allow-private-fetch lifts the address check, as it does in drr.
 
 MANUAL RUNS (a URL instead of stdin)
 ------------------------------------
