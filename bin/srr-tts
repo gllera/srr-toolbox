@@ -103,6 +103,15 @@ KNOBS
                             age-swept asset cache.
   --asset-dir <dir>         manual runs: where tts/ audio goes (what
                             $SRR_ASSET_DIR carries on the fetch path)
+  --allow-private-fetch     let the voice download reach a private address.
+                            The download (piper's, from Hugging Face) goes
+                            to public addresses only, every redirect hop
+                            included, like every fetch in this toolbox: a
+                            host resolving to a loopback, private,
+                            link-local or otherwise reserved address (the set
+                            drr's own fetcher refuses) is refused, and the
+                            item passes through unchanged, as on any
+                            download failure.
 
 MANUAL RUNS (parameters instead of stdin)
 -----------------------------------------
@@ -131,7 +140,13 @@ import wave
 from bs4 import BeautifulSoup
 from bs4.element import NavigableString, PreformattedString, Tag
 
-VERSION = "1.5"
+# srr_netguard.py, the guard against private addresses, sits beside this file:
+# srr-uvrun's `uv run --script` puts its directory on sys.path, a load by path
+# (the tests) does not.
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import srr_netguard as netguard
+
+VERSION = "1.6"
 
 DEFAULT_MAX_CHARS = 32_768  # roomy backstop, not timeout-proof: an article
 # filling it outruns the default --cmd-timeout on the fetch-loop box class
@@ -450,6 +465,11 @@ def fetch_voice(voice: str, voices_dir: str, onnx: str, conf: str):
     The piper import stays inside — see ensure_voice."""
     from pathlib import Path
     from piper.download_voices import download_voice
+    # piper downloads with urllib.request.urlopen itself: route that through
+    # the guard against private addresses. Should a piper release fetch some
+    # other way, the guard would no longer cover it; tests/test_netguard.py
+    # fails then (its huggingface.co refusal check).
+    netguard.install()
     os.makedirs(voices_dir, exist_ok=True)
     log("downloading voice %s -> %s" % (voice, voices_dir))
     stage = tempfile.mkdtemp(dir=voices_dir, prefix=".dl-")
@@ -614,7 +634,7 @@ def run_item(item: dict, cfg: dict) -> dict:
             starts = synthesize(ensure_voice(voice, cfg["voices_dir"]),
                                 kept, dest)
         except Exception as e:  # any failure degrades — never fails the cycle
-            log("synthesis failed (%s): %s" % (voice, e))
+            log("synthesis failed (%s): %s" % (voice, netguard.describe(e)))
             return item
         try:
             write_sidecar(sidecar, starts)
@@ -773,7 +793,7 @@ def parse_argv(argv):
 
 
 def main():
-    argv = sys.argv[1:]
+    argv = netguard.take_flag(sys.argv[1:])
     # Help/version report on STDERR: stdout is srr's protocol channel, and
     # their text is not JSON — on the fetch path it would fail srr's parse and
     # drop the article as surely as a non-zero exit would. A stray help token
