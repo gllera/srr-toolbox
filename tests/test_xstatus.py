@@ -160,6 +160,9 @@ srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 EP = "http://127.0.0.1:%d/tweet-result" % srv.server_address[1]
 CFG = {"timeout": 3.0, "endpoint": EP, "max": 10}
+# The stand-in endpoint listens on loopback, which the guard refuses unless
+# told: here, and with --allow-private-fetch on the protocol path below.
+mod.netguard.ALLOW_PRIVATE = True
 
 ROUTES["111"] = (200, fixture("photo.json"))
 ROUTES["222"] = (200, fixture("text.json"))
@@ -209,7 +212,7 @@ def run(stdin, *args):
     p = subprocess.run([sys.executable, "-I", "-c",
                         "import importlib.machinery as m,sys;"
                         "l=m.SourceFileLoader('x',sys.argv[1]);mod=l.load_module();sys.argv=sys.argv[1:];mod.main()",
-                        SCRIPT, "--endpoint", EP, *args],
+                        SCRIPT, "--endpoint", EP, "--allow-private-fetch", *args],
                        input=stdin, capture_output=True, text=True,
                        env=dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path)))
     return p

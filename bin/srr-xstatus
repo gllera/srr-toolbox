@@ -58,6 +58,19 @@ KNOBS
   --timeout <s>      each request's timeout (default 8)
   --endpoint <url>   the syndication endpoint (default X's public one)
   --max <n>          posts expanded per item (default 10, the rest stay stubs)
+  --allow-private-fetch
+                     let a request reach a private address (below)
+
+PRIVATE ADDRESSES
+-----------------
+The endpoint is X's public one unless --endpoint names another, and either
+can redirect anywhere: like every script here that fetches, this step
+connects to public addresses only, every redirect hop included, and refuses
+a host that resolves to a loopback, private, link-local or otherwise
+reserved address (the set drr's own fetcher refuses). A refusal leaves the
+stub as it was, as any other failure does, and names the host and the
+address on stderr. An --endpoint on your own network needs
+--allow-private-fetch, the opt-out drr's own fetcher takes.
 
 MANUAL RUNS (a URL instead of stdin)
 ------------------------------------
@@ -68,6 +81,7 @@ builds the item a stub would give and pretty-prints the result.
 import html
 import json
 import math
+import os
 import re
 import sys
 import urllib.error
@@ -76,7 +90,13 @@ import urllib.request
 
 from bs4 import BeautifulSoup, NavigableString, Tag
 
-VERSION = "1.0"
+# srr_netguard.py, the guard against private addresses, sits beside this file:
+# srr-uvrun's `uv run --script` puts its directory on sys.path, a load by path
+# (the tests) does not.
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import srr_netguard as netguard
+
+VERSION = "1.1"
 
 ENDPOINT = "https://cdn.syndication.twimg.com/tweet-result"
 DEFAULT_TIMEOUT = 8.0
@@ -238,7 +258,7 @@ def fetch_tweet(tid: str, cfg: dict) -> dict:
     sep = "&" if "?" in cfg["endpoint"] else "?"
     req = urllib.request.Request(cfg["endpoint"] + sep + q, headers={
         "User-Agent": UA, "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=cfg["timeout"]) as r:
+    with netguard.urlopen(req, timeout=cfg["timeout"]) as r:
         if r.status != 200:
             raise OSError("HTTP %d" % r.status)
         body = r.read(MAX_BODY + 1)
@@ -410,7 +430,7 @@ def expand(content: str, cfg: dict):
             try:
                 cache[tid] = render(fetch_tweet(tid, cfg))
             except Exception as e:
-                log("status %s: %s: leaving the stub" % (tid, e))
+                log("status %s: %s: leaving the stub" % (tid, netguard.describe(e)))
                 cache[tid] = None
         if cache[tid] is None:
             continue
@@ -478,7 +498,7 @@ def parse_argv(argv):
 
 
 def main():
-    argv = sys.argv[1:]
+    argv = netguard.take_flag(sys.argv[1:])
     if argv and argv[0] in ("-h", "--help", "help"):
         print(__doc__, file=sys.stderr)
         return
@@ -495,7 +515,7 @@ def main():
         try:
             content = render(fetch_tweet(tid, cfg))
         except Exception as e:
-            sys.exit("srr-xstatus: %s" % e)
+            sys.exit("srr-xstatus: %s" % netguard.describe(e))
         item = {"guid": fnv1a32(url), "title": "", "content": content, "link": url,
                 "published": None}
         json.dump(item, sys.stdout, indent=2, ensure_ascii=False)
