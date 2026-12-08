@@ -22,9 +22,11 @@ Each redirect hop is a connection of its own, so every hop is checked.
 
   * urllib: urlopen() opens through an opener whose HTTP and HTTPS
     connections connect through create_connection() below. It speaks http(s)
-    only: the stock opener also follows a redirect to ftp: (a connection
-    this check would never see) and opens file: and data: URLs, which
-    answer "unknown url type" here.
+    only: file: and data: URLs answer "unknown url type", and a redirect to
+    anything but http(s) (ftp:, which the stock opener follows over a
+    connection this check would never see, file:, data:) is a
+    RefusedRedirect, whatever the flag says, so a script treats it as the
+    refusal it is rather than as a network failure.
   * httpx: transport() is an httpx.HTTPTransport whose connection pool
     connects through a checked httpcore network backend. httpx has no public
     hook for that: the backend goes on the pool's private attribute, which
@@ -64,6 +66,8 @@ WHAT IT DOES NOT COVER
 import http.client
 import ipaddress
 import socket
+import urllib.error
+import urllib.parse
 import urllib.request
 
 FLAG = "--allow-private-fetch"
@@ -159,6 +163,17 @@ class Refused(OSError):
         super().__init__(msg + " (%s allows it)" % FLAG)
 
 
+class RefusedRedirect(Refused):
+    """A redirect to a URL that is not http(s), refused whatever the flag
+    says: nothing here opens one. .host is the redirecting host, .address
+    the target URL, cut to 100 characters."""
+
+    def __init__(self, host, url):
+        self.host, self.address = host, url[:100]
+        OSError.__init__(self, "refusing the redirect from %s to %r: not an http(s) URL"
+                         % (host, self.address))
+
+
 def refusal(exc):
     """The Refused behind exc (itself, a URLError's reason, an httpx error's
     cause), else None."""
@@ -246,18 +261,40 @@ class _HTTPSHandler(urllib.request.HTTPSHandler):
         return super().do_open(_HTTPSConnection, req, **kw)
 
 
+class _RedirectHandler(urllib.request.HTTPRedirectHandler):
+    """The stock handler, except that a redirect to anything but http(s) is a
+    RefusedRedirect in a URLError, like every refusal here. The stock one
+    follows ftp: and turns file: or data: into an HTTPError, which a script
+    cannot tell from a network failure or a server's own error."""
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        target = headers.get("location") or headers.get("uri")
+        if target is not None:
+            try:
+                scheme = urllib.parse.urlsplit(urllib.parse.urljoin(req.full_url, target)).scheme
+            except ValueError:
+                scheme = ""
+            if scheme not in ("http", "https"):
+                fp.close()
+                host = urllib.parse.urlsplit(req.full_url).hostname or req.host
+                raise urllib.error.URLError(RefusedRedirect(host, target))
+        return super().http_error_302(req, fp, code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
 _OPENER = None
 
 
 def opener():
     """The guarded urllib opener: build_opener's handlers minus the proxy,
-    ftp:, file: and data: ones, with checked HTTP(S) connections."""
+    ftp:, file: and data: ones, with checked HTTP(S) connections and
+    redirects."""
     global _OPENER
     if _OPENER is None:
         o = urllib.request.OpenerDirector()
         for h in (urllib.request.UnknownHandler(), _HTTPHandler(), _HTTPSHandler(),
-                  urllib.request.HTTPDefaultErrorHandler(),
-                  urllib.request.HTTPRedirectHandler(),
+                  urllib.request.HTTPDefaultErrorHandler(), _RedirectHandler(),
                   urllib.request.HTTPErrorProcessor()):
             o.add_handler(h)
         _OPENER = o

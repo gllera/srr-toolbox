@@ -136,6 +136,11 @@ except httpx.ConnectError as e:
     check("refusal: found behind an httpx error's cause", g.refusal(e), r)
 check("refusal: none behind another failure",
       g.refusal(urllib.error.URLError(ConnectionRefusedError(111, "refused"))), None)
+r = g.RefusedRedirect("www.example.com", "ftp://www.example.com/" + "x" * 200)
+check("RefusedRedirect: names both, the URL cut, and offers no flag (none allows it)",
+      str(r), "refusing the redirect from www.example.com to 'ftp://www.example.com/%s': "
+               "not an http(s) URL" % ("x" * 78))
+check_true("RefusedRedirect: a Refused, so refusal() finds it", g.refusal(urllib.error.URLError(r)) is r)
 
 check("take_flag: off by default", g.ALLOW_PRIVATE, False)
 check("take_flag: removes the flag", g.take_flag(["--a", "--allow-private-fetch", "x"]), ["--a", "x"])
@@ -195,6 +200,8 @@ TARGET_ROUTES["/ok"] = (200, {}, b"loopback twin")    # what a second resolution
 ORIGIN_ROUTES["/ok"] = (200, {}, b"public")
 ORIGIN_ROUTES["/hop"] = (302, {"Location": TARGET + "/secret"}, b"")
 ORIGIN_ROUTES["/ftp"] = (302, {"Location": "ftp://127.0.0.1:%d/secret" % P}, b"")
+ORIGIN_ROUTES["/file"] = (301, {"Location": "file:///etc/hostname"}, b"")
+ORIGIN_ROUTES["/data"] = (307, {"Location": "data:,secret"}, b"")
 
 REAL_BLOCKED = g.blocked_ip
 
@@ -257,12 +264,14 @@ check("urllib: the allowed origin answers", urllib_get(ORIGIN + "/ok"), b"public
 r = urllib_refusal(ORIGIN + "/hop")
 check_true("urllib: a redirect from it to loopback is refused", isinstance(r, g.Refused), r)
 check("urllib: the redirect was asked, its target never", (origin.hits[-1], len(target.hits)), ("/hop", n))
-try:
-    urllib_get(ORIGIN + "/ftp")
-    check_true("urllib: a redirect to ftp: is not followed", False)
-except urllib.error.URLError as e:
-    check_true("urllib: a redirect to ftp: is not followed", "unknown url type" in str(e), e)
-check("urllib: nor did it reach the loopback server", len(target.hits), n)
+# A redirect to anything but http(s) is a refusal, so a script takes it as
+# one (a media file stays hotlinked) instead of as a network failure.
+for path, scheme in (("/ftp", "ftp:"), ("/file", "file:"), ("/data", "data:")):
+    r = urllib_refusal(ORIGIN + path)
+    check_true("urllib: a redirect to %s is a RefusedRedirect" % scheme,
+               isinstance(r, g.RefusedRedirect) and r.host == "127.0.0.2"
+               and r.address.startswith(scheme), r)
+check("urllib: nor did one reach the loopback server", len(target.hits), n)
 try:
     urllib_get("file:///etc/hostname")
     check_true("urllib: file: is not opened", False)
@@ -296,6 +305,8 @@ check("urllib --allow-private-fetch: the loopback server answers",
       urllib_get(TARGET + "/secret"), b"secret")
 check("urllib --allow-private-fetch: and through the redirect",
       urllib_get(ORIGIN + "/hop"), b"secret")
+check_true("urllib --allow-private-fetch: a redirect to ftp: is still refused",
+           isinstance(urllib_refusal(ORIGIN + "/ftp"), g.RefusedRedirect))
 g.ALLOW_PRIVATE = False
 
 # ---------------------------------------------------------------- httpx
@@ -338,6 +349,13 @@ with client() as c:
           c.get("http://rebind.example:%d/ok" % P).content, b"public")
 check("httpx: resolved once", LOOKUPS, ["rebind.example"])
 check("httpx: the loopback twin never asked", len(target.hits), n)
+with client() as c:
+    try:
+        c.get(ORIGIN + "/ftp")
+        check_true("httpx: a redirect to ftp: is not followed", False)
+    except httpx.HTTPError as e:
+        check_true("httpx: a redirect to ftp: is not followed", True, e)
+check("httpx: nor did it reach the loopback server", len(target.hits), n)
 os.environ["http_proxy"] = ORIGIN
 o = len(origin.hits)
 check_true("httpx: http_proxy is not used", isinstance(httpx_refusal(TARGET + "/secret"), g.Refused))
@@ -434,6 +452,23 @@ check("sitemap: the watermark passes the refused page", out["etag"], "2099-01-02
 check_true("sitemap: and says why, naming the address",
            "refusing 127.0.0.1" in err.getvalue() and "skipped" in err.getvalue(), err.getvalue())
 check("sitemap: the refused page never asked", len(target.hits), n)
+
+# A page redirecting to ftp: is skipped for good, even at a host the run
+# reached: the redirect is the page's, and a retry would meet it again.
+ORIGIN_ROUTES["/redir.xml"] = (200, {}, (
+    '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+    '<url><loc>%s/ftp</loc><lastmod>2099-01-01T00:00:00Z</lastmod></url>'
+    '<url><loc>%s/page</loc><lastmod>2099-01-02T00:00:00Z</lastmod></url></urlset>'
+    % (ORIGIN, ORIGIN)).encode())
+err = io.StringIO()
+try:
+    with contextlib.redirect_stderr(err):
+        out = sm.run_ingest({"url": ORIGIN + "/redir.xml"})
+except sm.BatchStopped as e:
+    out = {"items": [], "etag": str(e)}
+check("sitemap: a page redirecting to ftp: is skipped, the next one kept",
+      (len(out["items"]), out["etag"]), (1, "2099-01-02T00:00:00.000Z"))
+check_true("sitemap: and says why", "not an http(s) URL; skipped" in err.getvalue(), err.getvalue())
 public_origin(False)
 
 # --- srr-youtube
@@ -447,6 +482,12 @@ tmp = tempfile.mkdtemp(prefix="srr-netguard-test-")
 check("youtube: a refused thumbnail download is 'refused'",
       yt.download("https://127.0.0.1:%d/t.jpg" % P, os.path.join(tmp, "t.jpg"), 0), "refused")
 check_true("youtube: and leaves the other downloads on", yt.probing)
+public_origin(True)
+with contextlib.redirect_stderr(io.StringIO()):
+    check("youtube: a thumbnail redirecting to ftp: is 'refused' too",
+          yt.download(ORIGIN + "/ftp", os.path.join(tmp, "t.jpg"), 0), "refused")
+public_origin(False)
+check_true("youtube: which leaves the other downloads on", yt.probing)
 
 # --- srr-x
 req = json.dumps({"url": "@NASA"})
@@ -465,6 +506,11 @@ with contextlib.redirect_stderr(err):
 check("x: a refused media file stays hotlinked", got, None)
 check_true("x: without turning the other downloads off", sx.probing)
 check_true("x: and says why", "refusing 127.0.0.1" in err.getvalue(), err.getvalue())
+public_origin(True)
+with contextlib.redirect_stderr(io.StringIO()):
+    check("x: a media file redirecting to ftp: is 'refused' too",
+          sx.download(ORIGIN + "/ftp", os.path.join(tmp, "x", "m.jpg"), 0), "refused")
+public_origin(False)
 
 # --- srr-xstatus (a pipe step: a refusal leaves the stub, exit 0)
 stub = '<p>[<a href="https://x.com/u/status/222"><b>u</b></a>]</p>'
