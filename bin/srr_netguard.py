@@ -56,7 +56,8 @@ Each script that fetches takes --allow-private-fetch (drr's flag name), on
 its command line or in the command drr stores, and passes its argv through
 take_flag(), which sets ALLOW_PRIVATE: connections then resolve and connect
 as the standard library does. Everything else above stays. There is no
-environment variable: one explicit flag per mode.
+environment variable: one explicit flag per mode. drr's own flag and its
+DRR_ALLOW_PRIVATE_FETCH do not carry over: a command never reads them.
 
 A refusal is a Refused, an OSError naming the host and the address: urllib
 wraps it in a URLError (its reason), httpx in an httpx.ConnectError (its

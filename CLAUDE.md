@@ -77,12 +77,15 @@ previews and CLI runs queue instead of sharing the StringSession. Web mode needs
 ## Conventions
 
 - **Private addresses are refused by default.** drr's SSRF guard covers only its own
-  requests, so every request a script makes goes through `srr_netguard`
-  (`netguard.urlopen`, or `netguard.transport()` under an httpx client), which refuses a
-  host resolving to an address drr's `blockedIP` refuses, on every redirect hop.
-  `--allow-private-fetch` (drr's flag name, taken out of argv by `netguard.take_flag` at
-  the top of each `main`) opts out. Never call `urllib.request.urlopen` or build a bare
-  `httpx.Client` in a script.
+  requests, so every HTTP request a script makes goes through `srr_netguard`
+  (`netguard.urlopen`, or `netguard.transport()` under an httpx client), which never
+  connects to an address drr's `blockedIP` refuses, on every redirect hop, and refuses a
+  host with no other address. `--allow-private-fetch` (drr's flag name, taken out of argv
+  by `netguard.take_flag` at the top of each `main`) opts out; drr's own flag and
+  `DRR_ALLOW_PRIVATE_FETCH` never reach a script. Never call `urllib.request.urlopen` or
+  build a bare `httpx.Client` in a script. The one fetch outside the guard is
+  `srr-telegram`'s account mode: Telethon speaks MTProto to Telegram's own servers and
+  fetches no URL.
 - One explicit flag per mode, never env-sniffing or implicit fallback (e.g.
   `--no-auth`, `--selfhost`). Which mode is the default is a product decision the
   owner makes — ask before flipping one.

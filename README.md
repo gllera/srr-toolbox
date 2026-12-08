@@ -31,11 +31,14 @@ wrong.
 ## Private addresses
 
 drr's guard against private addresses covers only drr's own requests, so every script
-here that fetches refuses them itself, by default: a request whose host resolves to a
-loopback, private, link-local or otherwise reserved address (the set drr refuses) fails,
-every redirect hop included, with a message naming the host and the address. To fetch
-from your own network, add drr's flag name to the command, e.g.
-`-i "srr-sitemap --allow-private-fetch"`; there is no environment variable for it.
+here that fetches refuses them itself, by default, every redirect hop included: it never
+connects to a loopback, private, link-local or otherwise reserved address (the set drr
+refuses), and a request whose host has no other address fails with a message naming the
+host and the address, as does a redirect to anything but http(s). To fetch from your own
+network, add drr's flag name to the command, e.g. `-i "srr-sitemap --allow-private-fetch"`.
+drr's own `--allow-private-fetch` and `DRR_ALLOW_PRIVATE_FETCH` do not carry over to a
+command, and there is no environment variable for it. `srr-telegram`'s account mode is
+outside the guard: it speaks MTProto to Telegram's own servers and fetches no URL.
 
 ## Ingest strategies
 
