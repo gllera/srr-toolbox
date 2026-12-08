@@ -115,6 +115,19 @@ stable, so degrading beats failing the cycle. Only an https URL is ever
 downloaded; any other stays as it came. `srr preview` sends no asset_dir
 (self-hosting off), so previews hotlink too.
 
+PRIVATE ADDRESSES — --allow-private-fetch
+-----------------------------------------
+Every request (the instance's RSS, the syndication lookups, the media
+downloads) goes to public addresses only, every redirect hop included: a
+host that resolves to a loopback, private, link-local or otherwise reserved
+address (the set drr's own fetcher refuses) is refused. A refused feed fails
+the run with a message naming the host and the address; a refused media
+file stays hotlinked, as one that fails to download does, without turning
+the other downloads off. An instance on your own network needs the same
+opt-out drr's fetcher takes:
+
+  srr feed add ... -i "srr-x --allow-private-fetch --instance http://nitter.home.example"
+
 MANUAL RUNS (parameters instead of stdin)
 -----------------------------------------
 Normally srr drives this script by writing a JSON request to stdin. To test
@@ -135,6 +148,7 @@ from parameters and the result is pretty-printed:
   --asset-dir <dir>         store dir to download media into (what srr
                             sends as asset_dir; only used with --selfhost)
   --max-asset-size <bytes>  per-file media cap (absent/0 = no cap)
+  --allow-private-fetch     fetch from private addresses too (see above)
 """
 import sys, os, re, json, html, math, http.client
 import urllib.parse, urllib.request, urllib.error
@@ -145,9 +159,15 @@ import html5lib
 import httpx
 from bs4 import BeautifulSoup
 
+# srr_netguard.py, the guard against private addresses, sits beside this file:
+# srr-uvrun's `uv run --script` puts its directory on sys.path, a load by path
+# (the tests) does not.
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import srr_netguard as netguard
+
 NS = {"dc": "http://purl.org/dc/elements/1.1/"}
 
-VERSION = "1.9"
+VERSION = "1.10"
 
 UA = {"User-Agent": "SRR-x"}
 MAX_FEED_BYTES = 8_000_000     # feed-XML read cap (the request carries no knob)
@@ -206,14 +226,15 @@ def feed_url(url: str) -> str:
 # HTTP/1.1 request (measured 2026-07-04 — same URL and UA pass on h2), and
 # urllib can't speak h2. CDN media downloads stay on urllib below: pbs.twimg.com
 # has no such gate, and download()'s semantics are shared with srr-youtube.
+# Both connect through netguard, so neither reaches a private address.
 HTTP = None
 
 
 def http_client():
     global HTTP
     if HTTP is None:
-        HTTP = httpx.Client(http2=True, headers=UA, follow_redirects=True,
-                            timeout=30)
+        HTTP = httpx.Client(headers=UA, follow_redirects=True, timeout=30,
+                            transport=netguard.transport(http2=True))
     return HTTP
 
 
@@ -361,10 +382,11 @@ def video_url(tid: str, thumb: str):
 def download(url: str, dest: str, cap: int) -> str:
     """Stream url to dest honoring the byte cap; a partial file never lands at
     dest (.part + rename, so a run killed mid-download can't leave a truncated
-    file for a later cycle to reuse). -> 'ok' | 'toobig' | 'missing' | 'error'."""
+    file for a later cycle to reuse).
+    -> 'ok' | 'toobig' | 'missing' | 'refused' (a private address) | 'error'."""
     tmp = dest + ".part"
     try:
-        with urllib.request.urlopen(
+        with netguard.urlopen(
                 urllib.request.Request(url, headers=UA), timeout=30) as r:
             clen = int(r.headers.get("Content-Length") or 0)
             if cap and clen > cap:
@@ -386,9 +408,13 @@ def download(url: str, dest: str, cap: int) -> str:
         return "ok"
     except urllib.error.HTTPError as e:
         return "missing" if e.code == 404 else "error"
-    except (OSError, ValueError, http.client.HTTPException):
+    except (OSError, ValueError, http.client.HTTPException) as e:
         # HTTPException covers IncompleteRead: a server closing early with a
         # Content-Length set raises it mid-read, and it is NOT an OSError.
+        refused = netguard.refusal(e)
+        if refused is not None:
+            log(f"media {url}: {refused}")
+            return "refused"
         return "error"
     finally:
         if os.path.exists(tmp):
@@ -437,6 +463,8 @@ def selfhost_media(url: str, asset_dir: str, cap: int):
         log(f"media over asset cap {cap}: {url}")
     elif st == "error":
         probing = False       # network trouble, not a missing file
+    # 'refused' (a private address) says nothing of the network: the other
+    # downloads go on.
     return None
 
 
@@ -788,7 +816,7 @@ def cmd_ingest(req=None):
     try:
         result = run_ingest(req)
     except (httpx.HTTPError, urllib.error.URLError) as e:
-        sys.exit(f"srr-x: feed fetch failed: {e}")
+        sys.exit(f"srr-x: feed fetch failed: {netguard.describe(e)}")
     except ET.ParseError as e:
         sys.exit(f"srr-x: feed is not valid XML: {e}")
     if pretty:
@@ -800,7 +828,7 @@ def cmd_ingest(req=None):
 
 
 def main():
-    argv = strip_mode_flags(sys.argv[1:])
+    argv = strip_mode_flags(netguard.take_flag(sys.argv[1:]))
     if argv and argv[0] in ("-h", "--help", "help"):
         print(__doc__)
         return

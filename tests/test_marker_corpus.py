@@ -124,7 +124,7 @@ with open(os.path.join(STORE, srrx.asset_rel(PIC)), "wb") as fh:
     fh.write(b"IMG")                          # cached: self-hosting asks nothing
 srrx.SELFHOST = True
 srrx.resolving = False                        # no syndication lookups
-srrx.urllib.request.urlopen = no_network
+srrx.netguard.urlopen = no_network
 
 
 def run_gtproxy(c):

@@ -505,7 +505,7 @@ def fake_urlopen(req_obj, timeout=None):
     return FakeResp(r[1], {"Content-Length": str(len(r[1]))})
 
 
-mod.urllib.request.urlopen = fake_urlopen
+mod.netguard.urlopen = fake_urlopen
 
 
 def reset(routes, selfhost):
