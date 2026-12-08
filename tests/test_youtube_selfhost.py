@@ -87,7 +87,7 @@ def fake_urlopen(req_obj, timeout=None):
     return FakeResp(body, {})
 
 
-mod.urllib.request.urlopen = fake_urlopen
+mod.netguard.urlopen = fake_urlopen
 
 
 def reset(routes, selfhost):
@@ -292,14 +292,14 @@ class IncompleteResp:
         return False
 
 
-mod.urllib.request.urlopen = lambda req_obj, timeout=None: IncompleteResp()
+mod.netguard.urlopen = lambda req_obj, timeout=None: IncompleteResp()
 try:
     got = mod.download(MAXRES, os.path.join(store(), "yt", "f.jpg"), 0)
 except Exception as e:
     got = "raised: %r" % (e,)
 check("download: truncated stream (IncompleteRead) -> error, not a traceback",
       got, "error")
-mod.urllib.request.urlopen = fake_urlopen
+mod.netguard.urlopen = fake_urlopen
 
 
 # --- build_items end-to-end ----------------------------------------------------
@@ -402,7 +402,7 @@ def raise_304(req_obj, timeout=None):
     raise urllib.error.HTTPError(req_obj.full_url, 304, "Not Modified", {}, None)
 
 
-mod.urllib.request.urlopen = raise_304
+mod.netguard.urlopen = raise_304
 check("fetch_feed: 304 -> None (not_modified)",
       mod.fetch_feed({"url": "https://x", "etag": "e"}), None)
 check("run_ingest: 304 -> not_modified response",
@@ -421,13 +421,13 @@ def capture_timeout(req_obj, timeout=None):
     return FakeResp(b'<feed xmlns="http://www.w3.org/2005/Atom"/>', {})
 
 
-mod.urllib.request.urlopen = capture_timeout
+mod.netguard.urlopen = capture_timeout
 mod.fetch_feed({"url": "https://feed.example/x"})
 check_true("fetch_feed sets a timeout", bool(TIMEOUTS and TIMEOUTS[0]),
            "timeout=%r" % (TIMEOUTS,))
 
 # A feed that isn't XML must exit with a one-line diagnosis, not a traceback.
-mod.urllib.request.urlopen = (
+mod.netguard.urlopen = (
     lambda req_obj, timeout=None: FakeResp(b"not xml at all", {}))
 try:
     mod.cmd_ingest({"url": "https://feed.example/x"})
