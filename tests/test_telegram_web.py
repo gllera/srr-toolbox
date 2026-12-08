@@ -253,7 +253,7 @@ def must_not_download(req_obj, timeout=None):
     raise AssertionError("download attempted — valid cache must be reused")
 
 
-mod.urllib.request.urlopen = must_not_download
+mod.netguard.urlopen = must_not_download
 check("selfhost cache hit -> marker, no download",
       mod.web_media_element("image", "https://cdn.example/x.jpg", "tg/mychan/12",
                             0, STORE, 0, LINK),
@@ -269,7 +269,7 @@ def raise_urlerror(req_obj, timeout=None):
     raise urllib.error.URLError("connection reset")
 
 
-mod.urllib.request.urlopen = raise_urlerror
+mod.netguard.urlopen = raise_urlerror
 check("selfhost download error -> open-in-Telegram placeholder, not silence",
       mod.web_media_element("image", "https://cdn.example/gone.jpg", "tg/mychan/13",
                             0, STORE, 0, LINK),
@@ -297,7 +297,7 @@ class LyingResp:
         return False
 
 
-mod.urllib.request.urlopen = lambda req_obj, timeout=None: LyingResp()
+mod.netguard.urlopen = lambda req_obj, timeout=None: LyingResp()
 t_dest = os.path.join(STORE, "trunc.jpg")
 check("web_download: body short of Content-Length -> error",
       mod.web_download("https://cdn.example/t.jpg", t_dest, 0), "error")
@@ -320,7 +320,7 @@ class IncompleteResp:
         return False
 
 
-mod.urllib.request.urlopen = lambda req_obj, timeout=None: IncompleteResp()
+mod.netguard.urlopen = lambda req_obj, timeout=None: IncompleteResp()
 try:
     got = mod.web_download("https://cdn.example/i.jpg",
                            os.path.join(STORE, "inc.jpg"), 0)
@@ -345,7 +345,7 @@ class HugeResp:
         return False
 
 
-mod.urllib.request.urlopen = lambda req_obj, timeout=None: HugeResp()
+mod.netguard.urlopen = lambda req_obj, timeout=None: HugeResp()
 check("selfhost over-cap -> too-large note links the original post",
       mod.web_media_element("image", "https://cdn.example/big.jpg", "tg/mychan/14",
                             0, STORE, 100, LINK),
@@ -438,7 +438,7 @@ PAGE_WEB = channel(*(post("%s/%d" % (u, i))
                      for u, i in zip(BAD_USERS + GOOD_USERS, ids)))
 saved_web_get = mod.web_get
 mod.web_get = lambda url: PAGE_WEB if "before=" not in url else channel()
-mod.urllib.request.urlopen = fake_cdn
+mod.netguard.urlopen = fake_cdn
 mod.SELFHOST = True
 resp = mod.run_web_ingest({"url": "https://t.me/s/mychan", "asset_dir": STORE})
 items = {it["content"].rsplit("text of ", 1)[1].split("<", 1)[0]: it

@@ -89,6 +89,18 @@ notes, stickers and documents are skipped; items carry a different dedup guid
 than account mode (the preview page hides the numeric channel id), so switching
 an existing feed between modes re-imports its backlog once.
 
+PRIVATE ADDRESSES — --allow-private-fetch (web mode)
+----------------------------------------------------
+The web mode's requests (t.me's preview pages and, with --selfhost, the media
+URLs those pages name) go to public addresses only, every redirect hop
+included: a host that resolves to a loopback, private, link-local or
+otherwise reserved address (the set drr's own fetcher refuses) is refused. A
+refused page fails the run with a message naming the host and the address;
+a refused media file becomes the "open in Telegram" link a failed download
+leaves. --allow-private-fetch lifts the check, as it does in drr. The
+account mode speaks MTProto to Telegram's own servers and fetches no URL, so
+the flag changes nothing there.
+
 MANUAL RUNS (parameters instead of stdin)
 -----------------------------------------
 Normally srr drives this script by writing a JSON request to stdin. To test a
@@ -105,6 +117,7 @@ from parameters and the result is pretty-printed:
   --asset-dir <dir>         store dir to self-host media into (what srr sends
                             as asset_dir; absent = placeholders instead)
   --max-asset-size <bytes>  per-file media cap (absent/0 = no cap)
+  --allow-private-fetch     web mode: fetch from private addresses too (above)
 
 ENVIRONMENT
 -----------
@@ -153,7 +166,13 @@ try:
 except ModuleNotFoundError:
     bs4 = BeautifulSoup = None   # only web (no-account) mode needs it
 
-VERSION = "1.13"
+# srr_netguard.py, the guard against private addresses, sits beside this file:
+# srr-uvrun's `uv run --script` puts its directory on sys.path, a load by path
+# (the tests) does not.
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import srr_netguard as netguard
+
+VERSION = "1.14"
 
 
 # --- config -----------------------------------------------------------------
@@ -805,7 +824,7 @@ def web_username(url):
 
 def web_get(url):
     r = urllib.request.Request(url, headers={"User-Agent": WEB_UA})
-    with urllib.request.urlopen(r, timeout=30) as resp:
+    with netguard.urlopen(r, timeout=30) as resp:
         return resp.read().decode("utf-8", "replace")
 
 
@@ -941,7 +960,7 @@ def web_download(url, dest, cap):
     tmp = dest + ".part"
     try:
         r = urllib.request.Request(url, headers={"User-Agent": WEB_UA})
-        with urllib.request.urlopen(r, timeout=60) as resp:
+        with netguard.urlopen(r, timeout=60) as resp:
             clen = int(resp.headers.get("Content-Length") or 0)
             if cap and clen > cap:
                 return "toobig"
@@ -963,7 +982,7 @@ def web_download(url, dest, cap):
     except (OSError, ValueError, http.client.HTTPException) as e:
         # HTTPException covers IncompleteRead: a server closing early with a
         # Content-Length set raises it mid-read, and it is NOT an OSError.
-        log("download failed: %s (%s)" % (url, e))
+        log("download failed: %s (%s)" % (url, netguard.describe(e)))
         return "error"
     finally:
         if os.path.exists(tmp):
@@ -1171,7 +1190,7 @@ def cmd_ingest(req=None):
         try:
             result = run_web_ingest(req)
         except urllib.error.URLError as e:
-            sys.exit("srr-telegram: t.me fetch failed: %s" % e)
+            sys.exit("srr-telegram: t.me fetch failed: %s" % netguard.describe(e))
     if pretty:
         # manual run: readable for a human, not byte-compatible with srr's
         json.dump(result, sys.stdout, indent=2, ensure_ascii=False)
@@ -1208,7 +1227,7 @@ def cmd_login(argv):
 
 def main():
     global AUTH_MODE, SELFHOST
-    argv = sys.argv[1:]
+    argv = netguard.take_flag(sys.argv[1:])
     if "--auth" in argv and "--no-auth" in argv:
         sys.exit("srr-telegram: --auth and --no-auth are mutually exclusive")
     AUTH_MODE = "--no-auth" not in argv
