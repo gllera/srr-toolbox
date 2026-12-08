@@ -129,12 +129,16 @@ def blocked_ip(ip) -> bool:
     of those behind an IPv4-mapped (::ffff:a.b.c.d) or transition-format
     IPv6 address. Mirrors drr's blockedIP: deny unless global unicast (Go's
     IsGlobalUnicast), then the private and extra ranges, then the embedded
-    IPv4. A string that is not an IP address is blocked (fail closed)."""
+    IPv4. A string that is not an IP address is blocked (fail closed), and
+    so is an IPv6 address with a zone (fe80::1%eth0), which drr's
+    net.ParseIP rejects as not an IP address."""
     if not isinstance(ip, (ipaddress.IPv4Address, ipaddress.IPv6Address)):
         try:
             ip = ipaddress.ip_address(ip)
         except ValueError:
             return True
+    if getattr(ip, "scope_id", None):
+        return True
     # Go's To4: an IPv4 address, or the IPv4 inside ::ffff:a.b.c.d, is judged
     # as IPv4 by every predicate.
     v4 = ip if ip.version == 4 else ip.ipv4_mapped
@@ -215,6 +219,9 @@ def _blocked_answer(sa):
         return sa[0], "not an IP address"
     if blocked_ip(ip):
         return str(ip), "not a public address"
+    if len(sa) > 3 and sa[3]:
+        # A zone comes back as the scope id, not in the address string.
+        return "%s%%%s" % (sa[0], sa[3]), "an IPv6 address with a zone"
     return None
 
 

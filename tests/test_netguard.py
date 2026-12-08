@@ -96,8 +96,9 @@ BLOCKED = [
     # prefix (whole) and a local NAT64 prefix (10.0.0.1)
     "2002:7f00:1::1", "2002:a9fe:a9fe::", "2001:0:4136:e378:8000:63bf:80ff:fffe",
     "64:ff9b::808:808", "64:ff9b:1::a00:1",
-    # not an IP address at all: fail closed
-    "not-an-ip", "",
+    # not an IP address at all: fail closed; an IPv6 zone, which drr's
+    # net.ParseIP rejects as not an IP address, even on a public address
+    "not-an-ip", "", "2001:db8::1%eth0", "2001:db8::1%1", "fe80::1%lo",
 ]
 ALLOWED = [
     # documentation ranges are global unicast to drr's set (Go's) as here
@@ -142,6 +143,15 @@ check("RefusedRedirect: names both, the URL cut, and offers no flag (none allows
       str(r), "refusing the redirect from www.example.com to 'ftp://www.example.com/%s': "
                "not an http(s) URL" % ("x" * 78))
 check_true("RefusedRedirect: a Refused, so refusal() finds it", g.refusal(urllib.error.URLError(r)) is r)
+
+# A zone comes back from getaddrinfo as the socket address's scope id, not in
+# the address string: the zoned public address is refused (no network: a
+# numeric host is no DNS query).
+try:
+    g.checked_addresses("2001:db8::1%1", 80)
+    check_true("zone: a zoned public address is refused", False)
+except g.Refused as e:
+    check("zone: a zoned public address is refused", e.address, "2001:db8::1%1")
 
 check("take_flag: off by default", g.ALLOW_PRIVATE, False)
 check("take_flag: removes the flag", g.take_flag(["--a", "--allow-private-fetch", "x"]), ["--a", "x"])
