@@ -298,6 +298,8 @@ class Busy(http.server.BaseHTTPRequestHandler):
         pass
 
 
+# The stand-in proxy listens on loopback, which the guard refuses unless told.
+mod.netguard.ALLOW_PRIVATE = True
 srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Busy)
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 base = "http://127.0.0.1:%d/p" % srv.server_address[1]
@@ -335,6 +337,7 @@ except OSError:
     check("fetch: another status is not asked again", (len(Busy.seen), waits), (1, []))
 mod.sleep = real_sleep
 srv.shutdown()
+mod.netguard.ALLOW_PRIVATE = False
 
 # --- parse_argv --------------------------------------------------------------
 
@@ -375,7 +378,7 @@ check("protocol: bad JSON exits 0 with nothing on stdout", (p.returncode, p.stdo
 p = run(["--help"], ITEM)
 check_true("protocol: --help on stderr only", p.stdout == "" and "KNOBS" in p.stderr)
 p = run(["--version"], ITEM)
-check("protocol: --version on stderr only", (p.stdout, p.stderr.split()[:2]), ("", ["srr-gtproxy", "2.4"]))
+check("protocol: --version on stderr only", (p.stdout, p.stderr.split()[:2]), ("", ["srr-gtproxy", mod.VERSION]))
 p = run(["http://example.com/a"], "")
 check_true("manual: a failure exits non-zero", p.returncode != 0 and "https" in p.stderr, p.stderr)
 

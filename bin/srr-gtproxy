@@ -66,6 +66,18 @@ KNOBS
   --timeout <s>      the proxy request's timeout (default 30)
   --ua <string>      the User-Agent sent to the proxy (default a desktop
                      Chrome's)
+  --allow-private-fetch
+                     let a request reach a private address (below)
+
+PRIVATE ADDRESSES
+-----------------
+The request goes to Google's proxy host, but its redirects could lead
+anywhere: like every script here that fetches, this step connects to public
+addresses only, every redirect hop included, and refuses a host that
+resolves to a loopback, private, link-local or otherwise reserved address
+(the set drr's own fetcher refuses). A refusal keeps the item as it came,
+as any other failure does, and names the host and the address on stderr.
+--allow-private-fetch lifts the check, as it does in drr.
 
 MANUAL RUNS (a URL instead of stdin)
 ------------------------------------
@@ -76,6 +88,7 @@ the whole page in its content. To see what a feed would store, preview the
 whole pipe: drr preview <feed url> -p srr-gtproxy -p '#readability ...' ...
 """
 import json
+import os
 import re
 import sys
 import time
@@ -88,7 +101,13 @@ from bs4 import BeautifulSoup
 from bs4.dammit import EntitySubstitution
 from bs4.formatter import HTMLFormatter
 
-VERSION = "2.4"
+# srr_netguard.py, the guard against private addresses, sits beside this file:
+# srr-uvrun's `uv run --script` puts its directory on sys.path, a load by path
+# (the tests) does not.
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import srr_netguard as netguard
+
+VERSION = "2.5"
 
 PROXY_DOMAIN = "translate.goog"
 # sl=auto/tl=en is accepted for a page in any language (sl == tl is a 400)
@@ -391,7 +410,7 @@ def fetch_once(url: str, cfg: dict):
         "Accept": "text/html,application/xhtml+xml",
         "Accept-Language": "en",
     })
-    with urllib.request.urlopen(req, timeout=cfg["timeout"]) as r:
+    with netguard.urlopen(req, timeout=cfg["timeout"]) as r:
         if r.status != 200:
             raise OSError("HTTP %d" % r.status)
         body = r.read(MAX_BODY + 1)
@@ -454,7 +473,7 @@ def parse_argv(argv):
 
 
 def main():
-    argv = sys.argv[1:]
+    argv = netguard.take_flag(sys.argv[1:])
     if argv and argv[0] in ("-h", "--help", "help"):
         print(__doc__, file=sys.stderr)
         return
@@ -471,7 +490,7 @@ def main():
         try:
             result = run_item(item, cfg)
         except Exception as e:
-            sys.exit("srr-gtproxy: %s" % e)
+            sys.exit("srr-gtproxy: %s" % netguard.describe(e))
         json.dump(result, sys.stdout, indent=2, ensure_ascii=False)
         print()
         return
@@ -490,7 +509,7 @@ def main():
         result.pop("raw", None)
         out = json.dumps(result, allow_nan=False)
     except Exception as e:
-        log("%s: keeping the item as it is" % e)
+        log("%s: keeping the item as it is" % netguard.describe(e))
         return
     sys.stdout.write(out)
 
