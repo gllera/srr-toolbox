@@ -48,6 +48,18 @@ A refusal is a Refused, an OSError naming the host and the address: urllib
 wraps it in a URLError (its reason), httpx in an httpx.ConnectError (its
 cause), so every handler that already catches a failed request catches it.
 refusal() finds it behind either; describe() is the one-line message.
+
+WHAT IT DOES NOT COVER
+----------------------
+  * A request made some other way: srr-tts's voice download is covered only
+    while piper calls urllib.request.urlopen (install() swaps its opener),
+    and srr-telegram's account mode speaks MTProto to Telegram's servers.
+  * A host with a public and a private answer is refused whole, where drr's
+    dialer would try the public one: stricter, never looser.
+  * An IPv4-compatible ::a.b.c.d is in neither set, as in drr; Linux does not
+    route it to the IPv4 host.
+  * A refused media URL stays in the content as a hotlink: the reader's
+    browser may fetch it, the server never does.
 """
 import http.client
 import ipaddress
