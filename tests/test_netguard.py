@@ -6,15 +6,20 @@ fetching it with --allow-private-fetch.
   2. urllib and httpx against real local servers: a loopback server refused
      directly and through a redirect from an allowed origin, the same
      requests let through by the flag, one resolution per connection (no
-     DNS-rebinding window), every answer checked, http(s) only, no proxy;
+     DNS-rebinding window), every answer checked and only the allowed ones
+     connected to, a redirect to anything but http(s) refused, no proxy; the
+     self-checks that stop a script when a stack no longer goes through the
+     guard;
   3. each script's entry point refusing a loopback (or loopback-resolving)
      feed URL, as drr runs it (stdin JSON, the stored command through
      /bin/sh -c) and by hand; and what a refused page or media file leaves.
 
 The redirect case needs an origin the guard allows without the network: the
 origin listens on 127.0.0.2, and the test (never a script's CLI) swaps
-netguard.blocked_ip for one that lets 127.0.0.2 alone through. Hosts that
-must resolve to loopback (dev.to, t.me, ...) go through a stand-in
+netguard.blocked_ip for one that lets 127.0.0.2 alone through. Binding
+127.0.0.2 needs all of 127/8 on loopback, as Linux has it; elsewhere (macOS)
+add the alias first (`sudo ifconfig lo0 alias 127.0.0.2`). Hosts that must
+resolve to loopback (dev.to, t.me, ...) go through a stand-in
 socket.getaddrinfo in-process.
 
 Run in the repo's uv project venv (httpx comes from pyproject.toml):
@@ -201,7 +206,8 @@ for _ in range(20):
     except OSError:
         origin.srv.server_close()
 else:
-    raise SystemExit("could not bind 127.0.0.1 and 127.0.0.2 on one port")
+    raise SystemExit("could not bind 127.0.0.1 and 127.0.0.2 on one port (127.0.0.2 must "
+                     "be on loopback: see the docstring)")
 P = origin.port
 TARGET = "http://127.0.0.1:%d" % P
 ORIGIN = "http://127.0.0.2:%d" % P
@@ -228,11 +234,14 @@ LOOKUPS = []
 
 
 def fake_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+    """DNS[host]'s answer: addresses, or (address, port) to send the
+    connection to another port."""
     if host not in DNS:
         return REAL_GAI(host, port, family, type, proto, flags)
     LOOKUPS.append(host)
-    return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip, int(port or 0)))
-            for ip in DNS[host]()]
+    return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "",
+             a if isinstance(a, tuple) else (a, int(port or 0)))
+            for a in DNS[host]()]
 
 
 socket.getaddrinfo = fake_getaddrinfo
@@ -299,12 +308,16 @@ except urllib.error.URLError as e:
 
 # One lookup per connection, the connection to what it answered: a name that
 # answers the allowed origin first and loopback after reaches the origin.
-DNS["rebind.example"] = answers(["127.0.0.2"], ["127.0.0.1"])
+# The name is localhost, so a connection that resolved it again by any road
+# (the stand-in, or the system's resolver behind a connect by name) would
+# land on the loopback twin on the same port.
+DNS["localhost"] = answers(["127.0.0.2"], ["127.0.0.1"])
 del LOOKUPS[:]
 check("urllib: a rebinding name connects to the address it was checked at",
-      urllib_get("http://rebind.example:%d/ok" % P), b"public")
-check("urllib: resolved once", LOOKUPS, ["rebind.example"])
+      urllib_get("http://localhost:%d/ok" % P), b"public")
+check("urllib: resolved once", LOOKUPS, ["localhost"])
 check("urllib: the loopback twin never asked", len(target.hits), n)
+del DNS["localhost"]
 
 # Like drr's dialer: a blocked answer is dropped, an allowed one is used, and
 # only a name with no allowed answer is refused, naming its first blocked one.
@@ -396,12 +409,13 @@ r = httpx_refusal(ORIGIN + "/hop")
 check_true("httpx: a redirect from it to loopback is refused", isinstance(r, g.Refused), r)
 check("httpx: nothing reached the loopback server", len(target.hits), n)
 del LOOKUPS[:]
-DNS["rebind.example"] = answers(["127.0.0.2"], ["127.0.0.1"])
+DNS["localhost"] = answers(["127.0.0.2"], ["127.0.0.1"])
 with client() as c:
     check("httpx: a rebinding name connects to the address it was checked at",
-          c.get("http://rebind.example:%d/ok" % P).content, b"public")
-check("httpx: resolved once", LOOKUPS, ["rebind.example"])
+          c.get("http://localhost:%d/ok" % P).content, b"public")
+check("httpx: resolved once", LOOKUPS, ["localhost"])
 check("httpx: the loopback twin never asked", len(target.hits), n)
+del DNS["localhost"]
 DNS["mixed.example"] = answers(["127.0.0.1", "127.0.0.2"])
 with client() as c:
     try:
@@ -669,23 +683,42 @@ def main_of(mod, argv, stdin=""):
     return code, out.getvalue(), err.getvalue()
 
 
+# The stand-in answers send the connection to a port bound but never
+# listening, so with --allow-private-fetch the connect itself is refused
+# ("Connection refused") without touching any real service: that error,
+# rather than a refusal, shows the flag let the request through.
+dead = socket.socket()
+dead.bind(("127.0.0.1", 0))
+DEAD = dead.getsockname()[1]
+
+
 def loopback_dns(*hosts):
     for h in hosts:
-        DNS[h] = answers(["127.0.0.1"])
+        DNS[h] = answers([("127.0.0.1", DEAD)])
 
 
-loopback_dns("dev.to", "t.me", "www-example-com.translate.goog", "huggingface.co")
+def let_through(name, text):
+    check_true(name, "refusing" not in text and "Connection refused" in text, text[-600:])
+
+
+loopback_dns("dev.to", "t.me", "www-example-com.translate.goog", "huggingface.co", "i.ytimg.com")
 
 dv = load("srr-devto")
 code, out, err = main_of(dv, [], json.dumps({"url": "https://dev.to/"}))
 check_true("devto: dev.to resolving to loopback fails the run, naming both",
            isinstance(code, str) and "refusing dev.to: it resolves to 127.0.0.1" in code, code)
-dv.netguard.ALLOW_PRIVATE = False
+code, out, err = main_of(dv, ["--allow-private-fetch"], json.dumps({"url": "https://dev.to/"}))
+g.ALLOW_PRIVATE = False
+let_through("devto --allow-private-fetch: the guard lets dev.to through", str(code))
 
 tg = load("srr-telegram")
 code, out, err = main_of(tg, ["--no-auth"], json.dumps({"url": "https://t.me/s/example"}))
 check_true("telegram --no-auth: t.me resolving to loopback fails the run, naming both",
            isinstance(code, str) and "refusing t.me: it resolves to 127.0.0.1" in code, code)
+code, out, err = main_of(tg, ["--no-auth", "--allow-private-fetch"],
+                         json.dumps({"url": "https://t.me/s/example"}))
+g.ALLOW_PRIVATE = False
+let_through("telegram --no-auth --allow-private-fetch: the guard lets t.me through", str(code))
 dest = os.path.join(tmp, "tg.jpg")
 check("telegram: a refused media file is a failed download (open-in-Telegram link)",
       tg.web_download("https://127.0.0.1:%d/m.jpg" % P, dest, 0), "error")
@@ -700,6 +733,18 @@ check_true("gtproxy: and names the host and the address",
 code, out, err = main_of(gt, ["https://www.example.com/a"])
 check_true("gtproxy: a manual run fails loudly",
            isinstance(code, str) and "refusing www-example-com.translate.goog" in code, code)
+code, out, err = main_of(gt, ["--allow-private-fetch"],
+                         json.dumps({"guid": 1, "title": "t", "content": "<p>teaser</p>",
+                                     "link": "https://www.example.com/a", "published": None}))
+g.ALLOW_PRIVATE = False
+check("gtproxy --allow-private-fetch: the item is kept on the failed connect", (code, out), (None, ""))
+let_through("gtproxy --allow-private-fetch: the guard lets the proxy host through", err)
+
+# srr-youtube's size probes: a refused HEAD counts as a missing size, so the
+# feed's own thumbnail is used and the probes stay on for the next item.
+check("youtube: refused size probes fall back to the feed's thumbnail",
+      yt.best_thumb("abcdefghijk", "https://example.com/t.jpg"), "https://example.com/t.jpg")
+check_true("youtube: without turning the probes off", yt.probing)
 
 # piper downloads the voice itself, with urllib.request.urlopen: the step
 # routes that through the guard, and a refused download passes the item through.
@@ -713,8 +758,16 @@ check_true("tts: a voice host resolving to loopback is refused, naming both",
            "refusing huggingface.co: it resolves to 127.0.0.1" in err, err[-600:])
 check_true("tts: and the item passes through unchanged",
            code is None and "<audio" not in out and "Hello there." in out, out)
+code, out, err = main_of(tts, ["--allow-private-fetch", "--voice", "en_US-lessac-medium",
+                               "--voices-dir", os.path.join(tmp, "v"),
+                               "--asset-dir", os.path.join(tmp, "store"), page])
+g.ALLOW_PRIVATE = False
+let_through("tts --allow-private-fetch: the guard lets the voice host through", err)
+check_true("tts --allow-private-fetch: the item passes through the failed download",
+           code is None and "Hello there." in out, out)
 
 socket.getaddrinfo = REAL_GAI
+dead.close()
 
 # --- through the real shebang and srr-uvrun, from a symlinked PATH dir as
 # drr-update lays them out: srr_netguard.py is found beside the real file.
