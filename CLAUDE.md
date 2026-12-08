@@ -38,7 +38,9 @@ sudo -u drr /opt/drr/bin/drr -o /srv/drr ...   # live store on the server — re
 ```
 
 There is no build/lint step. The Python scripts have no `.py` extension; tests import
-them by path via `importlib.machinery.SourceFileLoader`.
+them by path via `importlib.machinery.SourceFileLoader`. `bin/srr_netguard.py` is the one
+shared module (no exec bit, so drr's PATH mirror skips it); each script puts its own real
+directory on `sys.path` before importing it, so a load by path finds it too.
 
 ## Architecture
 
@@ -74,6 +76,13 @@ previews and CLI runs queue instead of sharing the StringSession. Web mode needs
 
 ## Conventions
 
+- **Private addresses are refused by default.** drr's SSRF guard covers only its own
+  requests, so every request a script makes goes through `srr_netguard`
+  (`netguard.urlopen`, or `netguard.transport()` under an httpx client), which refuses a
+  host resolving to an address drr's `blockedIP` refuses, on every redirect hop.
+  `--allow-private-fetch` (drr's flag name, taken out of argv by `netguard.take_flag` at
+  the top of each `main`) opts out. Never call `urllib.request.urlopen` or build a bare
+  `httpx.Client` in a script.
 - One explicit flag per mode, never env-sniffing or implicit fallback (e.g.
   `--no-auth`, `--selfhost`). Which mode is the default is a product decision the
   owner makes — ask before flipping one.

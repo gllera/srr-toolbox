@@ -17,6 +17,7 @@ bin/srr-tts         pipeline step: prepend a piper TTS narration to the article
 bin/srr-gtproxy     pipeline step: the whole page, read through Google Translate's site proxy
 bin/srr-xstatus     pipeline step: an embedded X post's link -> its text and media
 bin/srr-uvrun       shebang wrapper that runs the Python scripts in this repo's uv venv
+bin/srr_netguard.py shared module (not a command): the guard against private addresses
 tests/              self-checking test scripts + fixtures
 pyproject.toml      shared dependencies for every bin/ script, pinned by uv.lock
 ```
@@ -26,6 +27,15 @@ strategies by bare name, and `srr-uvrun` shebangs rely on it too. Symlinks into 
 PATH dir work fine (`srr-uvrun` sees through them via `readlink -f`), as does
 putting `bin/` on `PATH` directly. A missing entry fails loudly, never silently
 wrong.
+
+## Private addresses
+
+drr's guard against private addresses covers only drr's own requests, so every script
+here that fetches refuses them itself, by default: a request whose host resolves to a
+loopback, private, link-local or otherwise reserved address (the set drr refuses) fails,
+every redirect hop included, with a message naming the host and the address. To fetch
+from your own network, add drr's flag name to the command, e.g.
+`-i "srr-sitemap --allow-private-fetch"`; there is no environment variable for it.
 
 ## Ingest strategies
 
