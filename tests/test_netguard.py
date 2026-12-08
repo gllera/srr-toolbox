@@ -1,26 +1,41 @@
 """Tests for bin/srr_netguard.py, the guard against fetching private
-addresses:
+addresses, and for every script that fetches refusing one by default and
+fetching it with --allow-private-fetch.
 
   1. the address set, against drr's blockedIP (backend/mod/helper_ssrf.go);
   2. urllib and httpx against real local servers: a loopback server refused
      directly and through a redirect from an allowed origin, the same
      requests let through by the flag, one resolution per connection (no
-     DNS-rebinding window), every answer checked, http(s) only, no proxy.
+     DNS-rebinding window), every answer checked, http(s) only, no proxy;
+  3. each script's entry point refusing a loopback (or loopback-resolving)
+     feed URL, as drr runs it (stdin JSON, the stored command through
+     /bin/sh -c) and by hand; and what a refused page or media file leaves.
 
 The redirect case needs an origin the guard allows without the network: the
 origin listens on 127.0.0.2, and the test (never a script's CLI) swaps
-netguard.blocked_ip for one that lets 127.0.0.2 alone through. Names that
-must resolve to chosen addresses go through a stand-in socket.getaddrinfo.
+netguard.blocked_ip for one that lets 127.0.0.2 alone through. Hosts that
+must resolve to loopback (dev.to, t.me, ...) go through a stand-in
+socket.getaddrinfo in-process.
 
 Run in the repo's uv project venv (httpx comes from pyproject.toml):
     uv run tests/test_netguard.py
 """
+import contextlib
 import http.server
+import importlib.machinery
+import importlib.util
+import io
+import json
 import os
+import shlex
+import shutil
 import socket
+import subprocess
 import sys
+import tempfile
 import threading
 import urllib.error
+from datetime import datetime, timezone
 
 import httpx
 
@@ -46,6 +61,14 @@ def check_true(name, cond, detail=""):
     if not cond:
         print("   ", detail)
         failures.append(name)
+
+
+def load(script):
+    name = script.replace("-", "_")
+    loader = importlib.machinery.SourceFileLoader(name, os.path.join(BIN, script))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    loader.exec_module(mod)
+    return mod
 
 
 # =============================================================== 1. addresses
@@ -338,8 +361,205 @@ try:
 except RuntimeError:
     check_true("httpx: no pool backend to guard -> no transport (fail closed)", True)
 httpx.HTTPTransport = real_transport
+
+
+# ============================================================ 3. entry points
+
+def run(script, args, stdin="", shell=False):
+    """The script as drr runs it: argv from the stored command (through
+    /bin/sh -c with shell=True, as drr does), the request on stdin."""
+    cmd = [sys.executable, os.path.join(BIN, script)] + args
+    if shell:
+        cmd = ["/bin/sh", "-c", " ".join(shlex.quote(c) for c in cmd)]
+    return subprocess.run(cmd, input=stdin, capture_output=True, text=True, timeout=120)
+
+
+def last_line(p):
+    lines = [l for l in p.stderr.splitlines() if l.strip()]
+    return lines[-1] if lines else ""
+
+
+def refused_feed(name, p, host="127.0.0.1", address="127.0.0.1"):
+    """A refused feed: a non-zero exit whose last stderr line (what drr
+    shows as the fetch error) names the host and the address."""
+    line = last_line(p)
+    check_true(name, p.returncode != 0 and "refusing %s" % host in line and address in line
+               and "--allow-private-fetch" in line, (p.returncode, p.stderr[-600:]))
+
+
+NOW = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+TARGET_ROUTES["/sitemap.xml"] = (200, {"Content-Type": "application/xml"}, (
+    '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+    '<url><loc>%s/page</loc><lastmod>%s</lastmod></url></urlset>' % (TARGET, NOW)).encode())
+TARGET_ROUTES["/page"] = (200, {"Content-Type": "text/html"},
+                          b'<html><head><meta property="og:title" content="Local page"></head></html>')
+TARGET_ROUTES["/feed.xml"] = (200, {}, b'<feed xmlns="http://www.w3.org/2005/Atom"></feed>')
+TARGET_ROUTES["/NASA/rss"] = (200, {}, b"<rss><channel></channel></rss>")
+with open(os.path.join(HERE, "fixtures_xstatus", "text.json"), "rb") as fh:
+    TARGET_ROUTES["/tweet-result"] = (200, {"Content-Type": "application/json"}, fh.read())
+
+# --- srr-sitemap
+n = len(target.hits)
+req = json.dumps({"url": TARGET + "/sitemap.xml"})
+refused_feed("sitemap: a loopback sitemap URL fails the run", run("srr-sitemap", [], req))
+refused_feed("sitemap: by hand too", run("srr-sitemap", [TARGET + "/sitemap.xml"]))
+check("sitemap: nothing reached the loopback server", len(target.hits), n)
+p = run("srr-sitemap", ["--allow-private-fetch"], req, shell=True)
+check_true("sitemap --allow-private-fetch (the stored command): sitemap and page read",
+           p.returncode == 0 and [i["title"] for i in json.loads(p.stdout)["items"]] == ["Local page"],
+           p.stderr[-600:])
+p = run("srr-sitemap", ["--allow-private-fetch", TARGET + "/sitemap.xml"])
+check_true("sitemap --allow-private-fetch: by hand too",
+           p.returncode == 0 and "Local page" in p.stdout, p.stderr[-600:])
+
+# A refused page is skipped for good, like a 404: the batch goes on and the
+# watermark passes it (a retry would refuse it again and stop every batch).
+public_origin(True)
+ORIGIN_ROUTES["/mixed.xml"] = (200, {}, (
+    '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+    '<url><loc>%s/page</loc><lastmod>2099-01-01T00:00:00Z</lastmod></url>'
+    '<url><loc>%s/page</loc><lastmod>2099-01-02T00:00:00Z</lastmod></url></urlset>'
+    % (TARGET, ORIGIN)).encode())
+ORIGIN_ROUTES["/page"] = TARGET_ROUTES["/page"]
+sm = load("srr-sitemap")
+sm_now = datetime(2099, 1, 3, tzinfo=timezone.utc)
+real_select = sm.select_entries
+sm.select_entries = lambda entries, wm: real_select(entries, wm, now=sm_now)
+n = len(target.hits)
+err = io.StringIO()
+with contextlib.redirect_stderr(err):
+    out = sm.run_ingest({"url": ORIGIN + "/mixed.xml"})
+check("sitemap: a refused page is skipped, the public one kept", len(out["items"]), 1)
+check("sitemap: the watermark passes the refused page", out["etag"], "2099-01-02T00:00:00.000Z")
+check_true("sitemap: and says why, naming the address",
+           "refusing 127.0.0.1" in err.getvalue() and "skipped" in err.getvalue(), err.getvalue())
+check("sitemap: the refused page never asked", len(target.hits), n)
+public_origin(False)
+
+# --- srr-youtube
+req = json.dumps({"url": TARGET + "/feed.xml"})
+refused_feed("youtube: a loopback feed URL fails the run", run("srr-youtube", [], req))
+p = run("srr-youtube", ["--allow-private-fetch"], req, shell=True)
+check("youtube --allow-private-fetch (the stored command): the feed is read",
+      (p.returncode, json.loads(p.stdout or "{}").get("items")), (0, []))
+yt = load("srr-youtube")
+tmp = tempfile.mkdtemp(prefix="srr-netguard-test-")
+check("youtube: a refused thumbnail download is 'refused'",
+      yt.download("https://127.0.0.1:%d/t.jpg" % P, os.path.join(tmp, "t.jpg"), 0), "refused")
+check_true("youtube: and leaves the other downloads on", yt.probing)
+
+# --- srr-x
+req = json.dumps({"url": "@NASA"})
+refused_feed("x: a loopback --instance fails the run",
+             run("srr-x", ["--instance", TARGET], req))
+p = run("srr-x", ["--allow-private-fetch", "--instance", TARGET], req, shell=True)
+check("x --allow-private-fetch (the stored command): the instance's RSS is read",
+      (p.returncode, json.loads(p.stdout or "{}").get("items")), (0, []))
+p = run("srr-x", ["--instance", TARGET, "--allow-private-fetch", "@NASA"])
+check_true("x --allow-private-fetch: by hand too", p.returncode == 0 and '"items": []' in p.stdout,
+           p.stderr[-600:])
+sx = load("srr-x")
+err = io.StringIO()
+with contextlib.redirect_stderr(err):
+    got = sx.selfhost_media("https://127.0.0.1:%d/m.jpg" % P, tmp, 0)
+check("x: a refused media file stays hotlinked", got, None)
+check_true("x: without turning the other downloads off", sx.probing)
+check_true("x: and says why", "refusing 127.0.0.1" in err.getvalue(), err.getvalue())
+
+# --- srr-xstatus (a pipe step: a refusal leaves the stub, exit 0)
+stub = '<p>[<a href="https://x.com/u/status/222"><b>u</b></a>]</p>'
+item = json.dumps({"guid": 1, "title": "t", "content": stub, "link": "https://example.com/a",
+                   "published": None})
+p = run("srr-xstatus", ["--endpoint", TARGET + "/tweet-result"], item)
+check("xstatus: a loopback endpoint leaves the item (exit 0, nothing on stdout)",
+      (p.returncode, p.stdout), (0, ""))
+check_true("xstatus: and names the host and the address", "refusing 127.0.0.1" in p.stderr, p.stderr)
+p = run("srr-xstatus", ["--endpoint", TARGET + "/tweet-result", "--allow-private-fetch"], item, shell=True)
+check_true("xstatus --allow-private-fetch (the stored command): the post is expanded",
+           p.returncode == 0 and "First line" in json.loads(p.stdout or "{}").get("content", ""),
+           p.stderr[-600:])
+p = run("srr-xstatus", ["--endpoint", TARGET + "/tweet-result", "https://x.com/u/status/222"])
+refused_feed("xstatus: a manual run fails loudly", p)
+
+# --- the scripts whose hosts are fixed or derived: their names resolve to
+# loopback through the stand-in resolver, in-process.
+
+
+def main_of(mod, argv, stdin=""):
+    """mod.main() with argv and stdin -> (exit message or None, stdout, stderr)."""
+    saved = sys.argv, sys.stdin
+    sys.argv = [mod.__name__] + argv
+    sys.stdin = io.TextIOWrapper(io.BytesIO(stdin.encode()), encoding="utf-8")
+    out, err, code = io.StringIO(), io.StringIO(), None
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            mod.main()
+    except SystemExit as e:
+        code = e.code
+    finally:
+        sys.argv, sys.stdin = saved
+    return code, out.getvalue(), err.getvalue()
+
+
+def loopback_dns(*hosts):
+    for h in hosts:
+        DNS[h] = answers(["127.0.0.1"])
+
+
+loopback_dns("dev.to", "t.me", "www-example-com.translate.goog", "huggingface.co")
+
+dv = load("srr-devto")
+code, out, err = main_of(dv, [], json.dumps({"url": "https://dev.to/"}))
+check_true("devto: dev.to resolving to loopback fails the run, naming both",
+           isinstance(code, str) and "refusing dev.to: it resolves to 127.0.0.1" in code, code)
+dv.netguard.ALLOW_PRIVATE = False
+
+tg = load("srr-telegram")
+code, out, err = main_of(tg, ["--no-auth"], json.dumps({"url": "https://t.me/s/example"}))
+check_true("telegram --no-auth: t.me resolving to loopback fails the run, naming both",
+           isinstance(code, str) and "refusing t.me: it resolves to 127.0.0.1" in code, code)
+dest = os.path.join(tmp, "tg.jpg")
+check("telegram: a refused media file is a failed download (open-in-Telegram link)",
+      tg.web_download("https://127.0.0.1:%d/m.jpg" % P, dest, 0), "error")
+
+gt = load("srr-gtproxy")
+code, out, err = main_of(gt, [], json.dumps({"guid": 1, "title": "t", "content": "<p>teaser</p>",
+                                             "link": "https://www.example.com/a", "published": None}))
+check("gtproxy: a proxy host resolving to loopback keeps the item (exit 0, nothing out)",
+      (code, out), (None, ""))
+check_true("gtproxy: and names the host and the address",
+           "refusing www-example-com.translate.goog: it resolves to 127.0.0.1" in err, err)
+code, out, err = main_of(gt, ["https://www.example.com/a"])
+check_true("gtproxy: a manual run fails loudly",
+           isinstance(code, str) and "refusing www-example-com.translate.goog" in code, code)
+
+# piper downloads the voice itself, with urllib.request.urlopen: the step
+# routes that through the guard, and a refused download passes the item through.
+tts = load("srr-tts")
+page = os.path.join(tmp, "a.html")
+with open(page, "w") as fh:
+    fh.write("<p>Hello there.</p>")
+code, out, err = main_of(tts, ["--voice", "en_US-lessac-medium", "--voices-dir", os.path.join(tmp, "v"),
+                               "--asset-dir", os.path.join(tmp, "store"), page])
+check_true("tts: a voice host resolving to loopback is refused, naming both",
+           "refusing huggingface.co: it resolves to 127.0.0.1" in err, err[-600:])
+check_true("tts: and the item passes through unchanged",
+           code is None and "<audio" not in out and "Hello there." in out, out)
+
 socket.getaddrinfo = REAL_GAI
 
+# --- through the real shebang and srr-uvrun, from a symlinked PATH dir as
+# drr-update lays them out: srr_netguard.py is found beside the real file.
+links = os.path.join(tmp, "links")
+os.makedirs(links)
+os.symlink(os.path.join(BIN, "srr-sitemap"), os.path.join(links, "srr-sitemap"))
+env = dict(os.environ, PATH=os.pathsep.join([links, BIN, os.environ.get("PATH", "")]))
+check_true("shebang: uv is on PATH", shutil.which("uv", path=env["PATH"]) is not None)
+p = subprocess.run(["srr-sitemap", TARGET + "/sitemap.xml"], capture_output=True, text=True,
+                   env=env, cwd="/", timeout=300)
+refused_feed("shebang: srr-uvrun through a symlink loads the guard and refuses", p)
+
+shutil.rmtree(tmp, ignore_errors=True)
 print()
 if failures:
     raise SystemExit("FAILED: %d test(s): %s" % (len(failures), ", ".join(failures)))
