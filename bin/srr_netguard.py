@@ -32,13 +32,23 @@ hop is checked.
   * httpx: transport() is an httpx.HTTPTransport whose connection pool
     connects through a checked httpcore network backend. httpx has no public
     hook for that: the backend goes on the pool's private attribute, which
-    uv.lock pins and tests/test_netguard.py checks, and transport() raises
-    rather than build an unguarded transport if a later httpx lacks it.
+    uv.lock pins and tests/test_netguard.py checks. transport() takes no
+    proxy= and no uds=: through either, the address connected to is never
+    the destination's.
 
 Neither stack uses a proxy from the environment (http_proxy & co.): through
 a proxy the address connected to is the proxy's, and the destination's is
 resolved where this check cannot see it. drr's guarded client uses none
 either.
+
+Both stacks rest on a private hook: http.client's _create_connection and
+httpcore's pool backend. Before the first request each stack makes, a
+self-check sends one to 127.0.0.1 through it with the guard forced on, and
+raises RuntimeError unless the guard refuses it. A Python or httpx release
+that drops the hook, or keeps it and stops calling it, then stops the
+script instead of letting it fetch unguarded. The check needs no network: a
+working guard refuses before connecting, and a broken one dials loopback's
+discard port.
 
 THE OPT-OUT
 -----------
@@ -63,6 +73,7 @@ WHAT IT DOES NOT COVER
   * A refused media URL stays in the content as a hotlink: the reader's
     browser may fetch it, the server never does.
 """
+import functools
 import http.client
 import ipaddress
 import socket
@@ -225,13 +236,13 @@ def checked_addresses(host, port):
 
 
 def create_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT,
-                      source_address=None):
+                      source_address=None, *, allow_private=None):
     """socket.create_connection, connecting only to checked addresses: the
     host is resolved once (checked_addresses) and each answer that passed is
     tried in turn by its own socket address, so nothing resolves the name
-    again."""
+    again. allow_private overrides ALLOW_PRIVATE (the self-check's)."""
     host, port = address[:2]
-    if ALLOW_PRIVATE:
+    if ALLOW_PRIVATE if allow_private is None else allow_private:
         return socket.create_connection(address, timeout, source_address)
     err = None
     for family, type_, proto, _, sa in checked_addresses(host, port):
@@ -249,6 +260,17 @@ def create_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT,
             if sock is not None:
                 sock.close()
     raise err
+
+
+# The self-checks' request: loopback's discard port, which a working guard
+# refuses before connecting and a broken one dials harmlessly.
+_CANARY = ("127.0.0.1", 9)
+
+
+def _not_in_force(what, got):
+    return RuntimeError("srr_netguard: %s does not connect through the guard (a test "
+                        "request to 127.0.0.1 ended in %r, not a refusal); refusing to "
+                        "fetch unguarded" % (what, got))
 
 
 # ---------------------------------------------------------------- urllib
@@ -299,15 +321,36 @@ class _RedirectHandler(urllib.request.HTTPRedirectHandler):
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
+def _self_check_urllib():
+    """Raise RuntimeError unless a connection of each guarded class goes
+    through create_connection and is refused. http.client's
+    _create_connection is private: a release that stopped calling it would
+    otherwise turn the guard off without a word."""
+    for cls in (_HTTPConnection, _HTTPSConnection):
+        conn = cls(*_CANARY, timeout=2)
+        hooked = conn._create_connection is create_connection
+        conn._create_connection = functools.partial(create_connection, allow_private=False)
+        got = None
+        try:
+            conn.connect()
+        except Exception as e:
+            got = e
+        finally:
+            conn.close()
+        if not hooked or not isinstance(got, Refused):
+            raise _not_in_force("http.client's " + cls.__mro__[1].__name__, got)
+
+
 _OPENER = None
 
 
 def opener():
     """The guarded urllib opener: build_opener's handlers minus the proxy,
     ftp:, file: and data: ones, with checked HTTP(S) connections and
-    redirects."""
+    redirects. The first call runs the self-check."""
     global _OPENER
     if _OPENER is None:
+        _self_check_urllib()
         o = urllib.request.OpenerDirector()
         for h in (urllib.request.UnknownHandler(), _HTTPHandler(), _HTTPSHandler(),
                   urllib.request.HTTPDefaultErrorHandler(), _RedirectHandler(),
@@ -330,37 +373,89 @@ def install():
 
 # ---------------------------------------------------------------- httpx
 
-def transport(**kw):
-    """An httpx.HTTPTransport(**kw) whose connections are checked. Pass it as
-    httpx.Client(transport=...), which also leaves the environment's proxies
-    unused (http2= goes here, not to the Client)."""
+_BACKEND = None
+_HTTPX_CHECKED = False
+
+
+def _backend(allow_private=None):
+    """A checked httpcore network backend; allow_private overrides
+    ALLOW_PRIVATE (the self-check's)."""
+    global _BACKEND
+    if _BACKEND is None:
+        import httpcore
+
+        class _Backend(httpcore.SyncBackend):
+            def __init__(self, allow_private=None):
+                self.allow_private = allow_private
+
+            def connect_tcp(self, host, port, timeout=None, local_address=None,
+                            socket_options=None):
+                allow = ALLOW_PRIVATE if self.allow_private is None else self.allow_private
+                if allow:
+                    return super().connect_tcp(host, port, timeout, local_address, socket_options)
+                try:
+                    infos = checked_addresses(host, port)
+                except OSError as e:     # Refused, or the name does not resolve
+                    raise httpcore.ConnectError(str(e)) from e
+                err = None
+                for *_, sa in infos:
+                    try:
+                        # An IP literal: create_connection's lookup of it is no DNS query.
+                        return super().connect_tcp(sa[0], port, timeout, local_address,
+                                                   socket_options)
+                    except (httpcore.ConnectError, httpcore.ConnectTimeout) as e:
+                        err = e
+                raise err
+
+        _BACKEND = _Backend
+    return _BACKEND(allow_private)
+
+
+def _guarded_transport(kw, allow_private=None):
     import httpcore
     import httpx
 
-    class _Backend(httpcore.SyncBackend):
-        def connect_tcp(self, host, port, timeout=None, local_address=None,
-                        socket_options=None):
-            if ALLOW_PRIVATE:
-                return super().connect_tcp(host, port, timeout, local_address, socket_options)
-            try:
-                infos = checked_addresses(host, port)
-            except OSError as e:     # Refused, or the name does not resolve
-                raise httpcore.ConnectError(str(e)) from e
-            err = None
-            for *_, sa in infos:
-                try:
-                    # An IP literal: create_connection's lookup of it is no DNS query.
-                    return super().connect_tcp(sa[0], port, timeout, local_address,
-                                               socket_options)
-                except (httpcore.ConnectError, httpcore.ConnectTimeout) as e:
-                    err = e
-            raise err if err is not None else httpcore.ConnectError(
-                "%s: no address to connect to" % host)
-
     t = httpx.HTTPTransport(**kw)
     pool = getattr(t, "_pool", None)
-    if not isinstance(pool, httpcore.ConnectionPool) or not hasattr(pool, "_network_backend"):
+    if type(pool) is not httpcore.ConnectionPool or not hasattr(pool, "_network_backend"):
         raise RuntimeError("srr_netguard: this httpx has no connection pool backend to "
                            "guard; refusing to build an unguarded transport")
-    pool._network_backend = _Backend()
+    pool._network_backend = _backend(allow_private)
     return t
+
+
+def _self_check_httpx(kw):
+    """Raise RuntimeError unless a request through a transport built as
+    transport(**kw) builds it is refused, as an httpx.HTTPError: the pool
+    backend is a private attribute, and an httpcore that kept it but stopped
+    reading it would otherwise turn the guard off without a word."""
+    import httpx
+
+    t = _guarded_transport(kw, allow_private=False)
+    got = None
+    try:
+        t.handle_request(httpx.Request(
+            "GET", "http://%s:%d/" % _CANARY,
+            extensions={"timeout": dict.fromkeys(("connect", "read", "write", "pool"), 2)}))
+    except Exception as e:
+        got = e
+    finally:
+        t.close()
+    if not (isinstance(got, httpx.HTTPError) and refusal(got) is not None):
+        raise _not_in_force("httpcore's connection pool", got)
+
+
+def transport(**kw):
+    """An httpx.HTTPTransport(**kw) whose connections are checked. Pass it as
+    httpx.Client(transport=...), which also leaves the environment's proxies
+    unused (http2= goes here, not to the Client). The first call runs the
+    self-check. Raises TypeError for proxy= or uds=."""
+    global _HTTPX_CHECKED
+    for k in ("proxy", "uds"):
+        if kw.get(k) is not None:
+            raise TypeError("srr_netguard.transport() takes no %s=: through it the guard "
+                            "would never see the destination's address" % k)
+    if not _HTTPX_CHECKED:
+        _self_check_httpx(kw)
+        _HTTPX_CHECKED = True
+    return _guarded_transport(kw)

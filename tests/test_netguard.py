@@ -21,6 +21,7 @@ Run in the repo's uv project venv (httpx comes from pyproject.toml):
     uv run tests/test_netguard.py
 """
 import contextlib
+import http.client
 import http.server
 import importlib.machinery
 import importlib.util
@@ -324,6 +325,33 @@ check_true("urllib --allow-private-fetch: a redirect to ftp: is still refused",
            isinstance(urllib_refusal(ORIGIN + "/ftp"), g.RefusedRedirect))
 g.ALLOW_PRIVATE = False
 
+# The self-check: an http.client that kept _create_connection but stopped
+# calling it (here, a connect() of its own) stops the script before any
+# request, whatever the flag says.
+real_connect = http.client.HTTPConnection.connect
+
+
+def unhooked_connect(self):
+    self.sock = socket.create_connection((self.host, self.port), self.timeout)
+
+
+for allow in (False, True):
+    g.ALLOW_PRIVATE = allow
+    http.client.HTTPConnection.connect = unhooked_connect
+    g._OPENER = None
+    try:
+        g.opener()
+        check_true("urllib self-check (flag %s): an unhooked http.client stops the script" % allow,
+                   False)
+    except RuntimeError as e:
+        check_true("urllib self-check (flag %s): an unhooked http.client stops the script" % allow,
+                   "does not connect through the guard" in str(e), e)
+    http.client.HTTPConnection.connect = real_connect
+    g._OPENER = None
+    check_true("urllib self-check (flag %s): the real one passes" % allow, g.opener() is not None)
+    check("urllib self-check (flag %s): and leaves the flag as it was" % allow, g.ALLOW_PRIVATE, allow)
+g.ALLOW_PRIVATE = False
+
 # ---------------------------------------------------------------- httpx
 
 
@@ -405,6 +433,34 @@ try:
 except RuntimeError:
     check_true("httpx: no pool backend to guard -> no transport (fail closed)", True)
 httpx.HTTPTransport = real_transport
+
+# The self-check: an httpcore that kept the attribute but stopped reading it
+# (here, connections built on the default backend) stops the script.
+import httpcore  # noqa: E402
+
+real_create = httpcore.ConnectionPool.create_connection
+httpcore.ConnectionPool.create_connection = lambda self, origin: httpcore.HTTPConnection(origin=origin)
+g._HTTPX_CHECKED = False
+try:
+    g.transport(http2=True)
+    check_true("httpx self-check: a pool that ignores the backend stops the script", False)
+except RuntimeError as e:
+    check_true("httpx self-check: a pool that ignores the backend stops the script",
+               "does not connect through the guard" in str(e), e)
+httpcore.ConnectionPool.create_connection = real_create
+check_true("httpx self-check: the real one passes", g.transport(http2=True) is not None)
+check("httpx self-check: once a process", g._HTTPX_CHECKED, True)
+
+# No proxy= or uds=: through either the guard would never see the
+# destination's address.
+for kw in ({"proxy": ORIGIN}, {"uds": "/nonexistent.sock"}):
+    try:
+        g.transport(**kw)
+        got = None
+    except Exception as e:
+        got = e
+    check_true("httpx: transport(%s=) refused with a TypeError" % next(iter(kw)),
+               isinstance(got, TypeError), repr(got))
 
 
 # ============================================================ 3. entry points
