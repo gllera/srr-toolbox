@@ -344,9 +344,9 @@ def fake_urlopen(req, timeout=0):
     return mode["resp"]
 
 
-real_urlopen = urllib.request.urlopen
+real_urlopen = mod.netguard.urlopen
 real_fetch_json = FETCH_JSON
-urllib.request.urlopen = fake_urlopen
+mod.netguard.urlopen = fake_urlopen
 mod.fetch_json = real_fetch_json
 mode["resp"] = FakeResp(gzip.compress(PAYLOAD), {"Content-Encoding": "gzip"})
 check("fetch_json: gzip by header", mod.fetch_json("https://dev.to/api/articles", 5_000_000),
@@ -371,7 +371,7 @@ try:
     check("fetch_json: cap on decoded gzip", "returned", "raised")
 except (ValueError, zlib.error):
     check("fetch_json: cap on decoded gzip", True, True)
-urllib.request.urlopen = real_urlopen
+mod.netguard.urlopen = real_urlopen
 
 # ---- item 9: PAUSE_S between body requests, not before the first
 slept = []
@@ -389,7 +389,7 @@ out = subprocess.run([sys.executable, SCRIPT, "--help"], capture_output=True, te
 check("help: exit 0", out.returncode, 0)
 check("help: prints the docstring", out.stdout, mod.__doc__ + "\n")
 out = subprocess.run([sys.executable, SCRIPT, "--version"], capture_output=True, text=True)
-check("version: prints", out.stdout, "srr-devto 1.3\n")
+check("version: prints", out.stdout, "srr-devto %s\n" % mod.VERSION)
 
 print()
 if failures:
