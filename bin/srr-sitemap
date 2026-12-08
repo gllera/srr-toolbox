@@ -48,6 +48,19 @@ Each item's `guid` is fnv1a32 of the page URL; `published` is the page's
 sitemap's lastmod). Sitemaps and pages are read with gzip accepted and
 capped at the request's `max_size` (what srr sends; 5 MB on a manual run).
 
+PRIVATE ADDRESSES — --allow-private-fetch
+-----------------------------------------
+Sitemaps and pages are fetched from public addresses only, every redirect
+hop included: a host that resolves to a loopback, private, link-local or
+otherwise reserved address (the set drr's own fetcher refuses) is refused.
+A refused sitemap fails the run with a message naming the host and the
+address; a refused child sitemap is skipped like one that fails to
+download, and a refused page is skipped for good, like a 404 (retrying it
+would stop every batch there). A site on your own network needs the same
+opt-out drr's fetcher takes:
+
+  drr feed add ... -i "srr-sitemap --allow-private-fetch --match /posts/"
+
 MANUAL RUNS (parameters instead of stdin)
 -----------------------------------------
 Normally srr drives this script by writing a JSON request to stdin. To test a
@@ -69,13 +82,20 @@ from parameters and the result is pretty-printed:
   --asset-dir <dir>         accepted for contract symmetry; nothing is
                             self-hosted (covers hotlink to the page's host)
   --max-asset-size <bytes>  accepted for contract symmetry; unused
+  --allow-private-fetch     fetch from private addresses too (see above)
 """
-import sys, re, json, html, gzip, zlib, urllib.request, urllib.error, http.client
+import os, sys, re, json, html, gzip, zlib, urllib.request, urllib.error, http.client
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 
-VERSION = "1.1"
+# srr_netguard.py, the guard against private addresses, sits beside this file:
+# srr-uvrun's `uv run --script` puts its directory on sys.path, a load by path
+# (the tests) does not.
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import srr_netguard as netguard
+
+VERSION = "1.2"
 
 DEFAULT_UA = "Mozilla/5.0 (compatible; drr/1.0)"
 DEFAULT_MAX_SIZE = 5_000_000   # read cap when the request carries no max_size
@@ -148,13 +168,14 @@ def rfc3339(d) -> str:
 def fetch_bytes(url: str, cap: int):
     """GET url, gzip accepted, -> (body bytes, final url). Raises
     urllib.error.HTTPError / URLError / OSError on failure, URLError for a
-    URL that is not http(s). The body is cut at cap bytes, before and after
+    URL that is not http(s) and for a private address (netguard; its reason
+    is a netguard.Refused). The body is cut at cap bytes, before and after
     gzip decoding."""
     if not is_http(url):
         raise urllib.error.URLError(f"not an http(s) URL: {url[:80]!r}")
     hdr = {"User-Agent": OPTS["ua"], "Accept-Encoding": "gzip",
            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"}
-    r = urllib.request.urlopen(urllib.request.Request(url, headers=hdr), timeout=TIMEOUT)
+    r = netguard.urlopen(urllib.request.Request(url, headers=hdr), timeout=TIMEOUT)
     with r:
         raw = r.read(cap)
         final = r.geturl()
@@ -213,7 +234,7 @@ def collect_entries(url: str, cap: int):
             ckind, cgot = parse_sitemap(cbody)
         except (urllib.error.URLError, OSError, http.client.HTTPException,
                 ET.ParseError, ValueError) as e:
-            log(f"sitemap {child}: skipped: {e}")
+            log(f"sitemap {child}: skipped: {netguard.describe(e)}")
             continue
         if ckind != "urlset":
             log(f"sitemap {child}: nested index skipped (one level only)")
@@ -361,16 +382,22 @@ class BatchStopped(Exception):
 
 
 def fetch_page(loc: str, cap: int):
-    """-> page bytes, or None for a page that is gone for good (404/410).
+    """-> page bytes, or None for a page skipped for good: gone (404/410),
+    or at a private address (netguard), which a retry would refuse again.
     Raises BatchStopped on any other failure."""
     try:
         body, _ = fetch_bytes(loc, cap)
         return body
     except urllib.error.HTTPError as e:
         if e.code in (404, 410):
+            log(f"page {loc}: gone (HTTP {e.code}), skipped")
             return None
         raise BatchStopped(f"HTTP {e.code}") from e
     except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+        refused = netguard.refusal(e)
+        if refused is not None:
+            log(f"page {loc}: {refused}; skipped")
+            return None
         raise BatchStopped(str(e)) from e
 
 
@@ -395,9 +422,7 @@ def run_ingest(req):
         except BatchStopped as e:
             failure = f"page {loc}: {e}"
             break
-        if body is None:
-            log(f"page {loc}: gone (404/410), skipped")
-        else:
+        if body is not None:
             page = parse_page(body, loc, lastmod)
             site = page["site"] or site
             items.append(build_item(loc, page))
@@ -496,7 +521,7 @@ def cmd_ingest(req=None):
     try:
         result = run_ingest(req)
     except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
-        sys.exit(f"srr-sitemap: sitemap fetch failed: {e}")
+        sys.exit(f"srr-sitemap: sitemap fetch failed: {netguard.describe(e)}")
     except ET.ParseError as e:
         sys.exit(f"srr-sitemap: sitemap is not valid XML: {e}")
     except ValueError as e:
@@ -512,7 +537,7 @@ def cmd_ingest(req=None):
 
 
 def main():
-    argv = sys.argv[1:]
+    argv = netguard.take_flag(sys.argv[1:])
     if argv and argv[0] in ("-h", "--help", "help"):
         print(__doc__)
         return

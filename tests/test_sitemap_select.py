@@ -236,8 +236,8 @@ def fake_urlopen(req, timeout=0):
     return FakeResp(gzip.compress(URLSET.encode()), {"Content-Encoding": "gzip"})
 
 
-real_urlopen = mod.urllib.request.urlopen
-mod.urllib.request.urlopen = fake_urlopen
+real_urlopen = mod.netguard.urlopen
+mod.netguard.urlopen = fake_urlopen
 body, final = mod.fetch_bytes("https://example.com/sitemap.xml.gz", 5_000_000)
 check("gzip: Content-Encoding body decoded", body, URLSET.encode())
 check("gzip: final url", final, "https://example.com/sitemap.xml.gz")
@@ -250,7 +250,7 @@ def fake_urlopen_magic(req, timeout=0):
     return FakeResp(gzip.compress(URLSET.encode()), {})
 
 
-mod.urllib.request.urlopen = fake_urlopen_magic
+mod.netguard.urlopen = fake_urlopen_magic
 body, _ = mod.fetch_bytes("https://example.com/sitemap.xml.gz", 5_000_000)
 check("gzip: magic bytes decoded without a Content-Encoding", body, URLSET.encode())
 packed = gzip.compress(URLSET.encode())
@@ -259,7 +259,7 @@ check_true("gzip: cap applies to the decoded bytes too",
            len(body) == len(packed) < len(URLSET), f"{len(body)} {len(packed)} {len(URLSET)}")
 for bad in ["file:///etc/hostname", "data:,hello", "ftp://example.com/s.xml"]:
     OPENED = []
-    mod.urllib.request.urlopen = lambda req, timeout=0: OPENED.append(req.full_url)
+    mod.netguard.urlopen = lambda req, timeout=0: OPENED.append(req.full_url)
     try:
         mod.fetch_bytes(bad, 5_000_000)
         got = "fetched"
@@ -269,7 +269,7 @@ for bad in ["file:///etc/hostname", "data:,hello", "ftp://example.com/s.xml"]:
         got = "raised: %r" % (e,)
     check("fetch_bytes: %s refused, never opened" % bad.split(":")[0], (got, OPENED),
           ("refused", []))
-mod.urllib.request.urlopen = real_urlopen
+mod.netguard.urlopen = real_urlopen
 
 print()
 if failures:
